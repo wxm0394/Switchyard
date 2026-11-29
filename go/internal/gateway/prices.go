@@ -83,6 +83,10 @@ var priceAliases = map[string]priceAlias{
 	// prefix); LiteLLM lists it as deepseek/deepseek-v4.1-flash.
 	// Same model as the -free alias above, minus the suffix.
 	"deepseek-v4.1-flash": {canonical: "deepseek/deepseek-v4.1-flash"},
+	// Lebrel serves an uncensored DeepSeek V4.1 Flash under the
+	// lebrel/ prefix; priced at the base model's rate as an
+	// estimate, like the dealignai uncensored alias above.
+	"lebrel/deepseek-v4.1-flash-uncensored": {canonical: "deepseek/deepseek-v4.1-flash", estimated: true},
 	// OpenRouter serves GLM-5.3 Flash under the z-ai/ slug, but the
 	// gateway route is namespaced openrouter/z-ai/glm-5.3-flash (the
 	// LevelNRead dedicated line, alias lnr). LiteLLM lists the
