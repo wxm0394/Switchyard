@@ -79,6 +79,10 @@ var priceAliases = map[string]priceAlias{
 	// deepseek/deepseek-v4.1-flash. Without this alias the route's
 	// cost_usd stays NULL and /cost/ drops the whole model.
 	"deepseek-v4.1-flash-free": {canonical: "deepseek/deepseek-v4.1-flash"},
+	// Zro serves DeepSeek V4.1 Flash under the bare id (no deepseek/
+	// prefix); LiteLLM lists it as deepseek/deepseek-v4.1-flash.
+	// Same model as the -free alias above, minus the suffix.
+	"deepseek-v4.1-flash": {canonical: "deepseek/deepseek-v4.1-flash"},
 	// OpenRouter serves GLM-5.3 Flash under the z-ai/ slug, but the
 	// gateway route is namespaced openrouter/z-ai/glm-5.3-flash (the
 	// LevelNRead dedicated line, alias lnr). LiteLLM lists the
