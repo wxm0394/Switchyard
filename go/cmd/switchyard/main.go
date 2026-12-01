@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 
@@ -150,10 +151,52 @@ func main() {
 		AllowedOrigins: splitCSV(os.Getenv("GATEWAY_ADMIN_ORIGINS")),
 	}
 	gw.RegisterAdmin(mux, guard)
+	mux.HandleFunc("/api/healthcheck", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true,"backend":"go"}`))
+	})
+	if staticDir := resolveStaticDir(); staticDir != "" {
+		log.Printf("serving static UI from %s", staticDir)
+		mux.Handle("/", spaFileHandler(staticDir))
+	}
 	// Client CORS for /v1/* (admin CORS is handled in RegisterAdmin).
 	addr := host + ":" + port
 	log.Printf("switchyard listening on %s (db %s)", addr, dbPath)
 	if err := http.ListenAndServe(addr, mux); err != nil {
 		log.Fatalf("switchyard: %v", err)
 	}
+}
+
+func resolveStaticDir() string {
+	if v := strings.TrimSpace(os.Getenv("SWITCHYARD_STATIC_DIR")); v != "" {
+		if info, err := os.Stat(v); err == nil && info.IsDir() {
+			return v
+		}
+	}
+	for _, candidate := range []string{"dist", "../dist", "/srv/switchyard/dist"} {
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return candidate
+		}
+	}
+	return ""
+}
+
+func spaFileHandler(staticDir string) http.Handler {
+	fs := http.FileServer(http.Dir(staticDir))
+	indexPath := filepath.Join(staticDir, "index.html")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/v1/") {
+			http.NotFound(w, r)
+			return
+		}
+		rel := strings.TrimPrefix(filepath.Clean(r.URL.Path), "/")
+		if rel != "" && rel != "." {
+			if info, err := os.Stat(filepath.Join(staticDir, rel)); err == nil && !info.IsDir() {
+				fs.ServeHTTP(w, r)
+				return
+			}
+		}
+		http.ServeFile(w, r, indexPath)
+	})
 }
