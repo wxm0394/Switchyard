@@ -26,6 +26,20 @@ import {
   Zap,
 } from 'lucide-react';
 import type { SwitchyardState, ViewId } from './types';
+import {
+  AdminAuthError,
+  createGatewayAlias,
+  createGatewayRoute,
+  fetchSwitchyardState,
+  getStoredAdminPassword,
+  patchGatewayConfig,
+  patchGatewayRoute,
+  previewMaskingLocal,
+  refreshKaggleNow,
+  resetGatewayRoute,
+  sendGatewayChat,
+  setStoredAdminPassword,
+} from './api';
 
 const NAV_SECTIONS: { group: string; items: { id: ViewId; label: string; icon: React.FC<{ className?: string }> }[] }[] = [
   {
@@ -108,26 +122,32 @@ export default function App() {
 
   const [refreshingQuota, setRefreshingQuota] = useState<string | null>(null);
   const [usageTab, setUsageTab] = useState<'allowances' | 'ledger' | 'masking'>('allowances');
+  const [apiError, setApiError] = useState<string | null>(null);
+  const [authRequired, setAuthRequired] = useState(false);
+  const [adminPwInput, setAdminPwInput] = useState(() => getStoredAdminPassword());
+
+  const loadState = async () => {
+    try {
+      const data = await fetchSwitchyardState();
+      setState(data);
+      setAuthRequired(false);
+      setApiError(null);
+    } catch (err) {
+      if (err instanceof AdminAuthError) {
+        setAuthRequired(true);
+        setApiError(err.message);
+      } else {
+        setApiError(err instanceof Error ? err.message : 'Failed to load Switchyard gateway state');
+      }
+    }
+  };
 
   useEffect(() => {
-    fetch('/api/state')
-      .then((r) => r.json())
-      .then((data: SwitchyardState) => setState(data))
-      .catch((err) => console.error('Failed to load Switchyard state:', err));
+    void loadState();
   }, []);
 
   useEffect(() => {
-    const timer = setTimeout(() => {
-      fetch('/api/masking/preview', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: maskTryInput }),
-      })
-        .then((r) => r.json())
-        .then((d) => setMaskTryOutput(d))
-        .catch(() => {});
-    }, 150);
-    return () => clearTimeout(timer);
+    setMaskTryOutput(previewMaskingLocal(maskTryInput, state?.settings.neverMask || []));
   }, [maskTryInput, state?.settings.neverMask]);
 
   const allModelSpecs = useMemo(() => {
@@ -158,120 +178,195 @@ export default function App() {
     setTimeout(() => setCopiedText(null), 1800);
   };
 
-  const updateAgentModel = async (agentId: string, model?: string, effort?: string) => {
-    const res = await fetch('/api/agents/model', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ agentId, model, effort }),
-    });
-    if (res.ok) {
-      setState(await res.json());
+  const submitAdminPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStoredAdminPassword(adminPwInput.trim());
+    await loadState();
+  };
+
+  const updateAgentModel = async (_agentId: string, model?: string, _effort?: string) => {
+    if (!model) return;
+    try {
+      const isAlias = state?.groups.some((g) => g.id === model) || ['coder', 'fast', 'reasoning', 'vision'].includes(model);
+      if (isAlias) {
+        await patchGatewayConfig({ dispatchMode: 'auto', pinnedModelId: '' });
+      } else {
+        const cleanModel = model.includes('/') ? model.split('/').slice(1).join('/') : model;
+        await patchGatewayConfig({ dispatchMode: 'pinned', pinnedModelId: cleanModel });
+      }
       setOpenPickerAgent(null);
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to update dispatch mode');
     }
   };
 
   const applyProfile = async (profileId: string) => {
-    const res = await fetch('/api/profiles/apply', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ profileId }),
-    });
-    if (res.ok) setState(await res.json());
+    try {
+      if (profileId.startsWith('pinned:')) {
+        await patchGatewayConfig({ dispatchMode: 'pinned', pinnedModelId: profileId.slice('pinned:'.length) });
+      } else {
+        await patchGatewayConfig({ dispatchMode: 'auto', pinnedModelId: '' });
+      }
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to apply profile');
+    }
   };
 
   const handleAddProvider = async (e: React.FormEvent) => {
     e.preventDefault();
-    const res = await fetch('/api/providers', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        id: newProvPreset,
-        name: newProvName,
+    try {
+      const models = newProvModels
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const modelId = models[0] || 'default-model';
+      await createGatewayRoute({
+        provider: newProvName || newProvPreset,
+        modelId,
+        upstreamModel: modelId,
         baseUrl: newProvUrl,
-        key: newProvKey,
-        models: newProvModels
-          .split(',')
-          .map((s) => s.trim())
-          .filter(Boolean),
-      }),
-    });
-    if (res.ok) {
-      setState(await res.json());
+        rawApiKey: newProvKey,
+        providerType: 'openai-compatible',
+      });
       setShowAddProvider(false);
       setNewProvKey('');
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to create route');
+    }
+  };
+
+  const handleToggleRoute = async (routeId: string, currentEnabled: boolean) => {
+    try {
+      await patchGatewayRoute(routeId, { enabled: !currentEnabled });
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to update route');
+    }
+  };
+
+  const handleResetRoute = async (routeId: string) => {
+    try {
+      await resetGatewayRoute(routeId);
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to reset route');
     }
   };
 
   const handleAddGroup = async (e: React.FormEvent) => {
     e.preventDefault();
-    const members = newGroupMembers
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const res = await fetch('/api/groups', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: newGroupName,
-        routing: newGroupRouting,
-        members,
-      }),
-    });
-    if (res.ok) {
-      setState(await res.json());
+    try {
+      const members = newGroupMembers
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      await createGatewayAlias({
+        alias: newGroupName,
+        targetModels: members,
+        description: `${newGroupName} (${newGroupRouting})`,
+      });
       setShowAddGroup(false);
       setNewGroupName('');
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to create alias');
     }
   };
 
   const refreshQuota = async (accountId?: string) => {
     setRefreshingQuota(accountId || 'all');
-    const res = await fetch('/api/usage/quotas/refresh', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ accountId }),
-    });
-    if (res.ok) setState(await res.json());
-    setTimeout(() => setRefreshingQuota(null), 400);
+    try {
+      if (accountId === 'kaggle') {
+        await refreshKaggleNow();
+      }
+      await loadState();
+    } finally {
+      setTimeout(() => setRefreshingQuota(null), 400);
+    }
   };
 
   const sendGatewayTest = async (e: React.FormEvent) => {
     e.preventDefault();
     setGwLoading(true);
+    setApiError(null);
     try {
-      const res = await fetch(gwEndpoint, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          agent: gwAgent,
-          model: gwModel,
-          prompt: gwPrompt,
-        }),
+      const preview = previewMaskingLocal(gwPrompt, state?.settings.neverMask || []);
+      const modelToSend = gwModel.includes('/') ? gwModel.split('/').slice(1).join('/') : gwModel;
+      const resp = await sendGatewayChat(modelToSend, gwPrompt);
+      setGwResult({
+        model: resp.model,
+        routingNote: resp.usage
+          ? `HTTP 200 · ${resp.usage.total_tokens ?? (resp.usage.prompt_tokens || 0) + (resp.usage.completion_tokens || 0)} tokens`
+          : 'HTTP 200 OK',
+        maskedPromptSentToVendor: preview.masked,
+        unmaskedReplyToAgent: resp.reply,
+        detections: preview.detections,
       });
-      const data = await res.json();
-      setGwResult(data);
-      const stateRes = await fetch('/api/state');
-      if (stateRes.ok) setState(await stateRes.json());
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Gateway chat request failed');
     } finally {
       setGwLoading(false);
     }
   };
 
   const updateSettings = async (patch: Partial<SwitchyardState['settings']>) => {
-    const res = await fetch('/api/settings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch),
-    });
-    if (res.ok) setState(await res.json());
+    try {
+      if (patch.privacyMode) {
+        await patchGatewayConfig({ privacyMode: patch.privacyMode });
+      }
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to update settings');
+    }
   };
+
+  if (authRequired) {
+    return (
+      <div className="min-h-screen bg-[#0d0e11] text-[#e6e8ee] flex items-center justify-center p-4">
+        <form
+          onSubmit={submitAdminPassword}
+          className="w-full max-w-sm bg-[#13161d] border border-zinc-800 rounded-xl p-6 space-y-4"
+        >
+          <div className="flex items-center gap-2 text-sm font-semibold text-zinc-100">
+            <Lock className="w-4 h-4 text-sky-400" />
+            Switchyard Admin Authentication
+          </div>
+          <p className="text-xs text-zinc-400">
+            Enter <code>GATEWAY_ADMIN_PASSWORD</code> to connect to the Go gateway API.
+          </p>
+          {apiError && <div className="text-xs text-rose-400">{apiError}</div>}
+          <input
+            type="password"
+            value={adminPwInput}
+            onChange={(e) => setAdminPwInput(e.target.value)}
+            placeholder="Admin password"
+            className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-sky-500"
+            autoFocus
+          />
+          <button
+            type="submit"
+            className="w-full text-xs py-2 rounded-lg bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold cursor-pointer"
+          >
+            Unlock Gateway Console
+          </button>
+        </form>
+      </div>
+    );
+  }
 
   if (!state) {
     return (
-      <div className="min-h-screen bg-[#0d0e11] text-[#e6e8ee] flex items-center justify-center">
-        <div className="flex items-center gap-3 text-sm text-zinc-400">
-          <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
-          Starting Switchyard gateway…
+      <div className="min-h-screen bg-[#0d0e11] text-[#e6e8ee] flex items-center justify-center p-4">
+        <div className="flex flex-col items-center gap-3 text-sm text-zinc-400">
+          <div className="flex items-center gap-3">
+            <div className="w-2.5 h-2.5 rounded-full bg-emerald-400 animate-pulse" />
+            Connecting to Switchyard Go gateway…
+          </div>
+          {apiError && <div className="text-xs text-rose-400">{apiError}</div>}
         </div>
       </div>
     );
@@ -535,6 +630,17 @@ export default function App() {
 
         {/* Page Body */}
         <div className="p-6 max-w-6xl w-full mx-auto space-y-6">
+          {apiError && (
+            <div className="px-4 py-2.5 rounded-lg bg-rose-950/60 border border-rose-800/80 text-xs text-rose-200 flex items-center justify-between">
+              <span>{apiError}</span>
+              <button
+                onClick={() => setApiError(null)}
+                className="text-rose-300 hover:text-white ml-4 cursor-pointer"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
           {/* ==================== AGENTS VIEW ==================== */}
           {view === 'agents' && (
             <div className="space-y-6">
@@ -896,24 +1002,41 @@ export default function App() {
                         </div>
                       </div>
 
-                      {p.keys.length > 0 && (
-                        <div className="pt-2.5 border-t border-zinc-800/60 flex items-center justify-between text-xs text-zinc-400">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            {p.keys.map((k) => (
-                              <span
-                                key={k.name}
-                                className={`text-[11px] font-mono px-2 py-0.5 rounded ${
-                                  k.off
-                                    ? 'bg-zinc-900 text-zinc-600 line-through'
-                                    : 'bg-zinc-800/70 text-zinc-300'
-                                }`}
-                              >
-                                {k.name}: {k.maskedKey}
-                              </span>
-                            ))}
-                          </div>
+                      <div className="pt-2.5 border-t border-zinc-800/60 flex items-center justify-between gap-2 text-xs text-zinc-400">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {p.keys.map((k) => (
+                            <span
+                              key={k.name}
+                              className={`text-[11px] font-mono px-2 py-0.5 rounded ${
+                                k.off
+                                  ? 'bg-zinc-900 text-zinc-600 line-through'
+                                  : 'bg-zinc-800/70 text-zinc-300'
+                              }`}
+                            >
+                              {k.name}: {k.maskedKey}
+                            </span>
+                          ))}
+                          {p.circuitState && (
+                            <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-800/50 text-zinc-400">
+                              {p.routeState || 'healthy'} / {p.circuitState}
+                            </span>
+                          )}
                         </div>
-                      )}
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
+                            onClick={() => handleToggleRoute(p.id, !p.keys[0]?.off)}
+                            className="text-[11px] px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
+                          >
+                            {p.keys[0]?.off ? 'Enable' : 'Disable'}
+                          </button>
+                          <button
+                            onClick={() => handleResetRoute(p.id)}
+                            className="text-[11px] px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 cursor-pointer"
+                          >
+                            Reset
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   ))}
                 </div>

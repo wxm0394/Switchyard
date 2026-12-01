@@ -1,57 +1,48 @@
-FROM golang:1.26-alpine AS build
+FROM node:22-alpine AS frontend
 
-WORKDIR /src
+WORKDIR /app
+COPY package.json ./
+COPY bun.lock* package-lock.json* ./
+RUN npm install --no-audit --no-fund
 
-COPY go.mod go.sum ./
+COPY index.html vite.config.ts tsconfig.json ./
+COPY src ./src
+RUN npm run build
+
+FROM golang:1.26-alpine AS backend
+
+WORKDIR /src/go
+COPY go/go.mod go/go.sum ./
 RUN go mod download
 
-COPY . .
+COPY go/ ./
+RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/switchyard ./cmd/switchyard
 
-ARG VERSION=dev
-RUN CGO_ENABLED=0 go build -tags nogui -trimpath \
-      -ldflags "-s -w -X main.version=${VERSION}" -o /out/magpie . \
-    && mkdir -p /config/home /config/cache /config/data /config/state
+FROM alpine:3.21
 
-# Debian, not distroless: a subscription's CLI is installed with its
-# vendor's `curl … | bash` (Cursor, Devin, Grok Build), and the CLI it
-# installs is a glibc binary that needs a full system's loader and
-# libraries. distroless with a copied curl ran the installer, but Cursor's
-# cursor-agent then failed with "cannot execute: required file not found".
-# Debian 12 has the glibc, libgcc and libstdc++ the plugins' Bun needs too,
-# and bash for a NAS panel's terminal. nonroot keeps distroless's uid 65532,
-# so a volume made by an older image stays writable.
-FROM debian:12-slim
+RUN apk add --no-cache ca-certificates wget \
+    && addgroup -g 65532 -S nonroot \
+    && adduser -u 65532 -S -G nonroot -h /data nonroot \
+    && mkdir -p /data /srv/switchyard/dist \
+    && chown -R 65532:65532 /data /srv/switchyard
 
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
-    && rm -rf /var/lib/apt/lists/* \
-    && groupadd -g 65532 nonroot \
-    && useradd -u 65532 -g nonroot -d /config/home -s /bin/bash nonroot
+COPY --from=backend /out/switchyard /usr/local/bin/switchyard
+COPY --from=frontend /app/dist /srv/switchyard/dist
 
-COPY --from=build /out/magpie /magpie
-# magpie on PATH, so `magpie accounts add …` works in that terminal
-RUN ln -s /magpie /usr/local/bin/magpie
 USER nonroot
-COPY --from=build --chown=65532:65532 /config /config
 
-# Everything magpie and the sign-ins it manages write goes into the volume:
-# its own files (/config/magpie), sign-ins kept where an agent keeps them
-# (~/.codex, ~/.claude…, under HOME), and the cache holding Bun and the
-# model catalog. magpie makes the folders a volume from an older image
-# lacks.
-ENV HOME=/config/home \
-    XDG_CONFIG_HOME=/config \
-    XDG_CACHE_HOME=/config/cache \
-    XDG_DATA_HOME=/config/data \
-    XDG_STATE_HOME=/config/state \
-    MAGPIE_ADDR=0.0.0.0:3425
+ENV SWITCHYARD_HOST=0.0.0.0 \
+    SWITCHYARD_PORT=3000 \
+    SWITCHYARD_DB_PATH=/data/switchyard.db \
+    SWITCHYARD_STATIC_DIR=/srv/switchyard/dist \
+    GATEWAY_MASTER_KEY_FILE=/data/master.key \
+    NODE_ENV=production
 
-VOLUME /config
+VOLUME /data
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-    CMD ["/magpie", "healthcheck"]
+    CMD ["wget", "-qO-", "http://127.0.0.1:3000/api/healthcheck"]
 
-EXPOSE 3425 3430
+EXPOSE 3000
 
-ENTRYPOINT ["/magpie"]
-CMD ["serve"]
+ENTRYPOINT ["/usr/local/bin/switchyard"]
