@@ -198,7 +198,7 @@ func (g *Gateway) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 	adaptiveOut := g.adaptiveOverview(aliases, enabled)
 	writeJSON(w, 200, map[string]interface{}{
-		"config": cfg, "providerKeys": keysOut, "catalogWatch": map[string]interface{}{"status": "not_implemented_in_go_phase3"},
+		"config": cfg, "providerKeys": keysOut, "catalogWatch": g.getCatalogWatchState(),
 		"routes": routesOut, "tokens": tokenOut, "aliases": aliasOut, "logs": logs,
 		"adaptive": adaptiveOut,
 		"stats": map[string]interface{}{"totalRequests": totalReq, "totalTokens": totalTok, "avgLatencyMs": avg, "activeTokensCount": activeCount, "rssMb": 0, "agentPool": map[string]interface{}{}},
@@ -849,7 +849,7 @@ func (g *Gateway) handleCatalogWatch(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]interface{}{"error": "method not allowed"})
 		return
 	}
-	writeJSON(w, 200, map[string]interface{}{"status": "not_implemented_in_go_phase3"})
+	writeJSON(w, 200, g.getCatalogWatchState())
 }
 
 func (g *Gateway) handleCatalogWatchRun(w http.ResponseWriter, r *http.Request) {
@@ -857,7 +857,8 @@ func (g *Gateway) handleCatalogWatchRun(w http.ResponseWriter, r *http.Request) 
 		writeJSON(w, 405, map[string]interface{}{"error": "method not allowed"})
 		return
 	}
-	writeJSON(w, 501, map[string]interface{}{"error": "Catalog watch run is not implemented in the Go backend yet"})
+	st := g.runCatalogWatch(r.Context())
+	writeJSON(w, 200, st)
 }
 
 func (g *Gateway) handleVerifyModelTools(w http.ResponseWriter, r *http.Request) {
@@ -866,13 +867,35 @@ func (g *Gateway) handleVerifyModelTools(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	body := readBody(r)
-	baseURL, _ := body["baseUrl"].(string)
-	modelID, _ := body["modelId"].(string)
-	if strings.TrimSpace(baseURL) == "" || strings.TrimSpace(modelID) == "" {
+	baseURL := strings.TrimSpace(stringVal(body["baseUrl"]))
+	modelID := strings.TrimSpace(stringVal(body["modelId"]))
+	apiKey := strings.TrimSpace(stringVal(body["apiKey"]))
+	providerKeyID := strings.TrimSpace(stringVal(body["providerKeyId"]))
+	routeID := strings.TrimSpace(stringVal(body["routeId"]))
+
+	if (baseURL == "" || apiKey == "") && (providerKeyID != "" || routeID != "") {
+		resolvedBase, resolvedKey, err := g.resolveKeyCredentials(providerKeyID, routeID)
+		if err != nil {
+			writeJSON(w, 404, map[string]interface{}{"supported": false, "latencyMs": 0, "error": err.Error()})
+			return
+		}
+		if baseURL == "" {
+			baseURL = resolvedBase
+		}
+		if apiKey == "" {
+			apiKey = resolvedKey
+		}
+	}
+	if baseURL == "" || modelID == "" {
 		writeJSON(w, 400, map[string]interface{}{"supported": false, "latencyMs": 0, "error": "baseUrl and modelId are required"})
 		return
 	}
-	writeJSON(w, 501, map[string]interface{}{"supported": false, "latencyMs": 0, "error": "verify-model-tools is not implemented in the Go backend yet"})
+	checkRoundtrip := true
+	if v, ok := body["roundtrip"].(bool); ok {
+		checkRoundtrip = v
+	}
+	status, res := g.verifyModelTools(r.Context(), baseURL, apiKey, modelID, checkRoundtrip)
+	writeJSON(w, status, res)
 }
 
 func (g *Gateway) handleOnboard501(w http.ResponseWriter, r *http.Request) {

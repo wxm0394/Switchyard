@@ -1,6 +1,7 @@
 import type {
   AdaptiveOverviewState,
   AgentItem,
+  CatalogWatchState,
   AgentSessionItem,
   MaskingRecord,
   ProviderItem,
@@ -164,6 +165,7 @@ export interface GoOverviewResponse {
     RequestedModel: string;
   }>;
   adaptive?: AdaptiveOverviewState;
+  catalogWatch?: CatalogWatchState;
   stats: {
     totalRequests: number;
     totalTokens: number;
@@ -393,6 +395,7 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
     version: 'Go Gateway',
     gatewayUrl: origin,
     adaptive: adaptiveState,
+    catalogWatch: overview.catalogWatch,
     profiles,
     agents,
     providers,
@@ -560,4 +563,23 @@ export function previewMaskingLocal(
     });
   }
   return { masked, detections };
+}
+
+export async function verifyRouteTools(routeId: string, modelId: string, baseUrl: string): Promise<{
+  supported: boolean;
+  latencyMs: number;
+  roundtripVerified?: boolean;
+  toolName?: string;
+  error?: string;
+}> {
+  return gatewayFetch('/api/gateway/verify-model-tools', {
+    method: 'POST',
+    body: JSON.stringify({ routeId, modelId, baseUrl }),
+  });
+}
+
+export async function runCatalogWatchNow(): Promise<CatalogWatchState> {
+  return gatewayFetch<CatalogWatchState>('/api/gateway/catalog-watch/run', {
+    method: 'POST',
+  });
 }

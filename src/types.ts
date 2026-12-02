@@ -206,10 +206,42 @@ export interface SwitchyardSettings {
   gatewayAddr: string;
 }
 
+export interface CatalogWatchVendor {
+  id: string;
+  brand: string;
+  homepage: string;
+  baseUrl: string;
+  freeNote: string;
+  products: string[];
+}
+
+export interface CatalogWatchState {
+  status: string;
+  lastCheckAt?: string;
+  totalProvidersChecked: number;
+  totalModelsDiscovered: number;
+  changes: Array<{
+    providerKeyId: string;
+    providerName: string;
+    baseUrl: string;
+    addedModels?: string[];
+    removedModels?: string[];
+  }>;
+  suggestions: Array<{
+    kind: string;
+    title: string;
+    detail: string;
+    baseUrl?: string;
+    modelId?: string;
+  }>;
+  freeVendors?: CatalogWatchVendor[];
+}
+
 export interface SwitchyardState {
   version: string;
   gatewayUrl: string;
   adaptive?: AdaptiveOverviewState;
+  catalogWatch?: CatalogWatchState;
   profiles: { id: string; name: string; description: string; agentModels: Record<string, string> }[];
   agents: AgentItem[];
   providers: ProviderItem[];

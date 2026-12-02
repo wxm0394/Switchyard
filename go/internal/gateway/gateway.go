@@ -46,9 +46,11 @@ type Gateway struct {
 	// Adaptive is the adaptive rotation controller. Nil means adaptive
 	// rotation is off. Set once at startup through SetAdaptive.
 	Adaptive *bridge.Controller
-	mu       sync.Mutex
-	rateWin  map[string]*rateWindow
-	halfOpen map[string]time.Time
+	mu           sync.Mutex
+	rateWin      map[string]*rateWindow
+	halfOpen     map[string]time.Time
+	catalogMu    sync.RWMutex
+	catalogState *CatalogWatchState
 }
 
 type rateWindow struct {
