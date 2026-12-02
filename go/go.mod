@@ -1,6 +1,6 @@
 module github.com/wxm0394/Switchyard
 
-go 1.24.0
+go 1.26.0
 
 require (
 	github.com/wxm0394/Multi-Armed-Bandit v0.2.1
