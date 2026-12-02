@@ -2,6 +2,9 @@ import type {
   AdaptiveOverviewState,
   AgentItem,
   CatalogWatchState,
+  CostSummaryState,
+  GatewayDiagnosticsState,
+  QuotaForecastEntry,
   AgentSessionItem,
   MaskingRecord,
   ProviderItem,
@@ -166,6 +169,7 @@ export interface GoOverviewResponse {
   }>;
   adaptive?: AdaptiveOverviewState;
   catalogWatch?: CatalogWatchState;
+  quotaForecasts?: QuotaForecastEntry[];
   stats: {
     totalRequests: number;
     totalTokens: number;
@@ -175,7 +179,7 @@ export interface GoOverviewResponse {
 }
 
 export async function fetchSwitchyardState(): Promise<SwitchyardState> {
-  const [overview, kaggleStatus] = await Promise.all([
+  const [overview, kaggleStatus, costSummary, diagnostics] = await Promise.all([
     gatewayFetch<GoOverviewResponse>('/api/gateway/overview?logLimit=200'),
     gatewayFetch<{
       enabled?: boolean;
@@ -184,6 +188,8 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
       lastError?: string | null;
       note?: string;
     }>('/api/gateway/kaggle/refresh-status').catch(() => null),
+    gatewayFetch<CostSummaryState>('/api/gateway/cost/summary?range=30d').catch(() => null),
+    gatewayFetch<GatewayDiagnosticsState>('/api/gateway/diagnostics').catch(() => null),
   ]);
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3000';
@@ -396,6 +402,9 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
     gatewayUrl: origin,
     adaptive: adaptiveState,
     catalogWatch: overview.catalogWatch,
+    quotaForecasts: overview.quotaForecasts || [],
+    costSummary,
+    diagnostics,
     profiles,
     agents,
     providers,
@@ -572,9 +581,43 @@ export async function verifyRouteTools(routeId: string, modelId: string, baseUrl
   toolName?: string;
   error?: string;
 }> {
-  return gatewayFetch('/api/gateway/verify-model-tools', {
+  return gatewayFetch(`/api/gateway/routes/${encodeURIComponent(routeId)}/verify-tools`, {
     method: 'POST',
     body: JSON.stringify({ routeId, modelId, baseUrl }),
+  });
+}
+
+export async function clearAuditLogs(): Promise<void> {
+  await gatewayFetch('/api/gateway/logs', { method: 'DELETE' });
+}
+
+export async function runCooldownProbeNow(): Promise<{
+  probedCount: number;
+  recoveredCount: number;
+}> {
+  return gatewayFetch('/api/gateway/cooldown-probe/run', {
+    method: 'POST',
+    body: JSON.stringify({ force: true }),
+  });
+}
+
+export async function cleanupOrphanedResources(deleteRouteIds: string[], deleteKeyIds: string[]): Promise<void> {
+  await gatewayFetch('/api/gateway/diagnostics/cleanup', {
+    method: 'POST',
+    body: JSON.stringify({ deleteRouteIds, deleteKeyIds }),
+  });
+}
+
+export async function onboardBatchModels(payload: {
+  providerName: string;
+  baseUrl: string;
+  apiKey?: string;
+  models: Array<{ id: string }>;
+  attachAlias?: string;
+}): Promise<void> {
+  await gatewayFetch('/api/gateway/onboard', {
+    method: 'POST',
+    body: JSON.stringify(payload),
   });
 }
 

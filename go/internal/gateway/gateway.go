@@ -49,8 +49,12 @@ type Gateway struct {
 	mu           sync.Mutex
 	rateWin      map[string]*rateWindow
 	halfOpen     map[string]time.Time
-	catalogMu    sync.RWMutex
-	catalogState *CatalogWatchState
+	catalogMu          sync.RWMutex
+	catalogState       *CatalogWatchState
+	forecastMu         sync.RWMutex
+	headerQuotas       map[string]HeaderRateLimitObservation
+	probeBackoffs      map[string]cooldownProbeBackoff
+	lastCooldownProbes []CooldownProbeResult
 }
 
 type rateWindow struct {
@@ -1301,6 +1305,9 @@ func (g *Gateway) callUpstream(cand scheduler.Candidate, origBody []byte, raw ma
 	req.Header.Set("Authorization", "Bearer "+key)
 	client := &http.Client{Timeout: time.Duration(timeoutMs) * time.Millisecond}
 	resp, err := client.Do(req)
+	if err == nil && resp != nil {
+		g.ObserveUpstreamRateLimitHeaders(cand.Key.ID, resp.Header)
+	}
 	if err != nil {
 		// Timeout detection: net.Error with Timeout() true.
 		if ne, ok := err.(net.Error); ok && ne.Timeout() {

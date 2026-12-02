@@ -28,6 +28,10 @@ import {
 import type { SwitchyardState, ViewId } from './types';
 import {
   AdminAuthError,
+  cleanupOrphanedResources,
+  clearAuditLogs,
+  onboardBatchModels,
+  runCooldownProbeNow,
   createGatewayAlias,
   createGatewayRoute,
   fetchSwitchyardState,
@@ -226,20 +230,62 @@ export default function App() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      const modelId = models[0] || 'default-model';
-      await createGatewayRoute({
-        provider: newProvName || newProvPreset,
-        modelId,
-        upstreamModel: modelId,
-        baseUrl: newProvUrl,
-        rawApiKey: newProvKey,
-        providerType: 'openai-compatible',
-      });
+      if (models.length > 1) {
+        await onboardBatchModels({
+          providerName: newProvName || newProvPreset,
+          baseUrl: newProvUrl,
+          apiKey: newProvKey,
+          models: models.map((id) => ({ id })),
+        });
+      } else {
+        const modelId = models[0] || 'default-model';
+        await createGatewayRoute({
+          provider: newProvName || newProvPreset,
+          modelId,
+          upstreamModel: modelId,
+          baseUrl: newProvUrl,
+          rawApiKey: newProvKey,
+          providerType: 'openai-compatible',
+        });
+      }
       setShowAddProvider(false);
       setNewProvKey('');
       await loadState();
     } catch (err) {
-      setApiError(err instanceof Error ? err.message : 'Failed to create route');
+      setApiError(err instanceof Error ? err.message : 'Failed to onboard provider routes');
+    }
+  };
+
+  const handleClearAuditLogs = async () => {
+    try {
+      await clearAuditLogs();
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to clear audit logs');
+    }
+  };
+
+  const handleRunCooldownProbe = async () => {
+    setRefreshingQuota('cooldown-probe');
+    try {
+      await runCooldownProbeNow();
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to run cooldown probe');
+    } finally {
+      setRefreshingQuota(null);
+    }
+  };
+
+  const handleCleanupOrphans = async () => {
+    if (!state?.diagnostics) return;
+    try {
+      const routeIds = (state.diagnostics.orphanedRoutes || []).map((r) => r.id);
+      const keyIds = (state.diagnostics.orphanedKeys || []).map((k) => k.id);
+      await cleanupOrphanedResources(routeIds, keyIds);
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to clean up orphaned resources');
     }
   };
 
@@ -983,14 +1029,24 @@ export default function App() {
                   <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
                     Configured Routes ({state.providers.length})
                   </h2>
-                  <button
-                    onClick={handleRunCatalogWatch}
-                    disabled={runningCatalogWatch}
-                    className="text-xs px-3 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center gap-1.5 cursor-pointer"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${runningCatalogWatch ? 'animate-spin' : ''}`} />
-                    {runningCatalogWatch ? 'Scanning Catalogs…' : 'Run Catalog Watch'}
-                  </button>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={handleRunCooldownProbe}
+                      disabled={refreshingQuota === 'cooldown-probe'}
+                      className="text-xs px-3 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 border border-emerald-500/30 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <Zap className="w-3.5 h-3.5" />
+                      {refreshingQuota === 'cooldown-probe' ? 'Probing Cooldowns…' : 'Probe Cooldown Recovery'}
+                    </button>
+                    <button
+                      onClick={handleRunCatalogWatch}
+                      disabled={runningCatalogWatch}
+                      className="text-xs px-3 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center gap-1.5 cursor-pointer"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${runningCatalogWatch ? 'animate-spin' : ''}`} />
+                      {runningCatalogWatch ? 'Scanning Catalogs…' : 'Run Catalog Watch'}
+                    </button>
+                  </div>
                 </div>
                 {state.catalogWatch && (
                   <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-3.5 space-y-2 text-xs">
@@ -1576,28 +1632,94 @@ export default function App() {
               {/* KPI Summary Row */}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                 <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4">
-                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">30d Requests</div>
-                  <div className="text-xl font-semibold text-zinc-100 mt-1 font-mono">1,428</div>
-                  <div className="text-[11px] text-emerald-400 mt-0.5">99.1% served after failover</div>
-                </div>
-                <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4">
-                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">Prompt Cache Hit Rate</div>
-                  <div className="text-xl font-semibold text-sky-400 mt-1 font-mono">0%</div>
-                  <div className="text-[11px] text-zinc-400 mt-0.5">No prompt caching; sticky is a routing bias only</div>
-                </div>
-                <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4">
-                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">Billed tokens (preview)</div>
-                  <div className="text-xl font-semibold text-emerald-400 mt-1 font-mono">usage tokens, not money</div>
-                  <div className="text-[11px] text-zinc-400 mt-0.5">See Daily budgets for per-provider caps</div>
-                </div>
-                <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4">
-                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">Masking preview (local only)</div>
-                  <div className="text-xl font-semibold text-indigo-300 mt-1 font-mono">
-                    {state.masking.total7d.toLocaleString()}
+                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">30d Priced Requests</div>
+                  <div className="text-xl font-semibold text-zinc-100 mt-1 font-mono">
+                    {(state.costSummary?.total_requests ?? state.usage.length).toLocaleString()}
                   </div>
-                  <div className="text-[11px] text-zinc-400 mt-0.5">Last 7 days (in-memory preview only; not server privacy)</div>
+                  <div className="text-[11px] text-emerald-400 mt-0.5">Live audit &amp; history ledger</div>
+                </div>
+                <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4">
+                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">Market-Ref Saved (30d)</div>
+                  <div className="text-xl font-semibold text-emerald-400 mt-1 font-mono">
+                    ${(state.costSummary?.total_cost_usd ?? 0).toFixed(2)}
+                  </div>
+                  <div className="text-[11px] text-zinc-400 mt-0.5">
+                    {state.costSummary?.note || 'LiteLLM market reference value'}
+                  </div>
+                </div>
+                <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4">
+                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">30d Billed Tokens</div>
+                  <div className="text-xl font-semibold text-sky-400 mt-1 font-mono">
+                    {(state.costSummary?.total_tokens ?? state.usage.reduce((acc, u) => acc + (u.billedTokens || 0), 0)).toLocaleString()}
+                  </div>
+                  <div className="text-[11px] text-zinc-400 mt-0.5">Upstream usage tokens</div>
+                </div>
+                <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4 flex flex-col justify-between">
+                  <div>
+                    <div className="text-[11px] uppercase tracking-wider text-zinc-500">Diagnostics &amp; Ledger</div>
+                    <div className="text-sm font-semibold text-zinc-200 mt-1 font-mono">
+                      {state.diagnostics?.cleanupChecklist?.length || 0} cleanup item(s)
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2 mt-2">
+                    <button
+                      onClick={handleClearAuditLogs}
+                      className="text-[11px] px-2.5 py-1 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 cursor-pointer"
+                    >
+                      Clear Audit Logs
+                    </button>
+                    {(state.diagnostics?.cleanupChecklist?.length || 0) > 0 && (
+                      <button
+                        onClick={handleCleanupOrphans}
+                        className="text-[11px] px-2.5 py-1 rounded bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 border border-amber-500/30 cursor-pointer"
+                      >
+                        Clean Orphans
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
+
+              {state.quotaForecasts && state.quotaForecasts.length > 0 && (
+                <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                      Real-Time Quota Exhaustion Forecast (x-ratelimit headers + 10m consumption rate)
+                    </span>
+                    <span className="text-[11px] font-mono text-zinc-500">
+                      Low-balance threshold: &lt;10% or &lt;20 req
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                    {state.quotaForecasts.map((qf) => (
+                      <div
+                        key={qf.keyId}
+                        className={`rounded-lg p-3 border text-xs space-y-1 ${
+                          qf.lowBalance
+                            ? 'bg-rose-950/30 border-rose-800/70 text-rose-200'
+                            : 'bg-[#0e1015] border-zinc-800/80 text-zinc-300'
+                        }`}
+                      >
+                        <div className="flex items-center justify-between font-semibold">
+                          <span>{qf.providerName}</span>
+                          <span className="font-mono text-[11px] px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-300">
+                            {qf.source} · {qf.metric}
+                          </span>
+                        </div>
+                        <div className="font-mono text-[11px] text-zinc-400">
+                          {qf.remaining != null && qf.limit != null
+                            ? `Remaining: ${qf.remaining.toLocaleString()} / ${qf.limit.toLocaleString()} (${qf.remainingPct ?? 100}%)`
+                            : `Used today: ${(qf.used ?? 0).toLocaleString()}`}
+                        </div>
+                        <div className="font-mono text-[11px] text-sky-300">
+                          {qf.ratePerMin != null ? `Rate: ${qf.ratePerMin}/min` : 'Rate: idle (<3 req / 10m)'}
+                          {qf.estimatedExhaustionAt ? ` · Exhausts ~${qf.estimatedExhaustionAt.slice(11, 19)} UTC` : ''}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {usageTab === 'allowances' && (
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-4">

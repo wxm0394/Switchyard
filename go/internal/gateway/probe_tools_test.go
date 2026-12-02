@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/wxm0394/Switchyard/internal/crypto"
 	"github.com/wxm0394/Switchyard/internal/scheduler"
@@ -159,5 +160,154 @@ func TestCatalogWatchRunDiffsModels(t *testing.T) {
 	routes, _ := mem.ListRoutes()
 	if len(routes) != 1 || routes[0].ModelID != "model-a" {
 		t.Fatalf("catalog watch must never mutate routes: %+v", routes)
+	}
+}
+
+func TestOnboardBatchImportAndHotSwap(t *testing.T) {
+	prev := allowLoopbackProbeForTest
+	allowLoopbackProbeForTest = true
+	defer func() { allowLoopbackProbeForTest = prev }()
+
+	mem := store.NewMemStore()
+	keyBytes := make([]byte, 32)
+	for i := range keyBytes {
+		keyBytes[i] = byte(i + 1)
+	}
+	gw := New(mem, Config{
+		MasterKey: keyBytes,
+		Decrypt:   func(e string) (string, error) { return crypto.Decrypt(keyBytes, e) },
+	})
+
+	// 1. Batch onboard with model metadata inference + alias attach
+	body := `{"providerName":"GroqTest","baseUrl":"http://127.0.0.1:8888/v1","apiKey":"gsk_1234567890","models":[{"id":"qwen/qwen2.5-coder-32b"},{"id":"gemini-2.5-flash"}],"attachAlias":"coder","prependToAlias":true}`
+	req := httptest.NewRequest(http.MethodPost, "/api/gateway/onboard", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	gw.handleOnboard(rec, req)
+	if rec.Code != 201 {
+		t.Fatalf("expected 201, got %d: %s", rec.Code, rec.Body.String())
+	}
+	routes, _ := mem.ListRoutes()
+	if len(routes) != 2 {
+		t.Fatalf("expected 2 imported routes, got %d", len(routes))
+	}
+	al, _ := mem.GetAlias("coder")
+	if al == nil || len(al.TargetModels) != 2 {
+		t.Fatalf("expected coder alias with 2 models, got %+v", al)
+	}
+
+	// 2. Hot-swap route
+	hsBody := `{"hotSwapRouteId":"` + routes[0].ID + `","baseUrl":"http://127.0.0.1:9999/v1","apiKey":"gsk_newkey9999"}`
+	req2 := httptest.NewRequest(http.MethodPost, "/api/gateway/onboard", strings.NewReader(hsBody))
+	rec2 := httptest.NewRecorder()
+	gw.handleOnboard(rec2, req2)
+	if rec2.Code != 200 {
+		t.Fatalf("expected 200 hot-swap, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+}
+
+func TestRouteVerifyToolsAndClearLogsAndDiagnostics(t *testing.T) {
+	prev := allowLoopbackProbeForTest
+	allowLoopbackProbeForTest = true
+	defer func() { allowLoopbackProbeForTest = prev }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"北京\"}"}}]}}]}`))
+	}))
+	defer srv.Close()
+
+	mem := store.NewMemStore()
+	keyBytes := make([]byte, 32)
+	for i := range keyBytes {
+		keyBytes[i] = byte(i + 3)
+	}
+	enc, _ := crypto.Encrypt(keyBytes, "sk-test")
+	_ = mem.UpsertKey(scheduler.ProviderKey{ID: "k1", Name: "K1", EncryptedKey: enc, KeyState: "healthy", BaseURL: srv.URL + "/v1"})
+	_ = mem.UpsertKey(scheduler.ProviderKey{ID: "k-orphan", Name: "OrphanKey", KeyState: "healthy"})
+	_ = mem.UpsertRoute(scheduler.Route{ID: "r1", ProviderKeyID: "k1", ModelID: "m1", UpstreamModel: "m1", BaseURL: srv.URL + "/v1", SupportsTools: false, Enabled: true})
+	_ = mem.UpsertRoute(scheduler.Route{ID: "r-orphan", ProviderKeyID: "missing-key", ModelID: "m2", Enabled: true})
+	_ = mem.AddAudit(store.AuditRow{RequestID: "req1", Timestamp: time.Now().UTC().Format(time.RFC3339)})
+
+	gw := New(mem, Config{
+		MasterKey: keyBytes,
+		Decrypt:   func(e string) (string, error) { return crypto.Decrypt(keyBytes, e) },
+	})
+
+	// 1. POST /api/gateway/routes/r1/verify-tools sets SupportsTools = true
+	reqVT := httptest.NewRequest(http.MethodPost, "/api/gateway/routes/r1/verify-tools", nil)
+	recVT := httptest.NewRecorder()
+	gw.handleRouteByID(recVT, reqVT)
+	if recVT.Code != 200 {
+		t.Fatalf("route verify-tools status %d: %s", recVT.Code, recVT.Body.String())
+	}
+	routes, _ := mem.ListRoutes()
+	for _, rt := range routes {
+		if rt.ID == "r1" && !rt.SupportsTools {
+			t.Fatal("expected r1 SupportsTools to be updated to true")
+		}
+	}
+
+	// 2. GET /api/gateway/diagnostics finds orphaned route & orphaned key
+	diag := gw.computeDiagnostics()
+	if len(diag["orphanedRoutes"].([]map[string]interface{})) != 1 || len(diag["orphanedKeys"].([]map[string]interface{})) != 1 {
+		t.Fatalf("unexpected diagnostics: %+v", diag)
+	}
+
+	// 3. DELETE /api/gateway/logs clears audit logs
+	reqDel := httptest.NewRequest(http.MethodDelete, "/api/gateway/logs", nil)
+	recDel := httptest.NewRecorder()
+	gw.handleLogs(recDel, reqDel)
+	if recDel.Code != 200 {
+		t.Fatalf("delete logs status %d: %s", recDel.Code, recDel.Body.String())
+	}
+	logs, _ := mem.ListAudit(10, 0)
+	if len(logs) != 0 {
+		t.Fatalf("expected 0 logs after clear, got %d", len(logs))
+	}
+}
+
+func TestCooldownEarlyRecoveryAndHeaderQuotaForecast(t *testing.T) {
+	prev := allowLoopbackProbeForTest
+	allowLoopbackProbeForTest = true
+	defer func() { allowLoopbackProbeForTest = prev }()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Ratelimit-Limit-Requests", "1000")
+		w.Header().Set("X-Ratelimit-Remaining-Requests", "50")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
+	}))
+	defer srv.Close()
+
+	mem := store.NewMemStore()
+	now := time.Now().UTC()
+	// Cooldown with 3 minutes remaining (< 50% of 15m default bench, > 60s min remaining)
+	until := now.Add(3 * time.Minute).Format(time.RFC3339)
+	_ = mem.UpsertKey(scheduler.ProviderKey{
+		ID: "k-cool", Name: "CooledProvider", ProviderType: "openai-compatible",
+		KeyState: "cooldown", CooldownUntil: until, BaseURL: srv.URL + "/v1",
+	})
+	for i := 0; i < 5; i++ {
+		_ = mem.AddAudit(store.AuditRow{
+			RequestID:             "r" + string(rune('a'+i)),
+			Timestamp:             now.Add(-1 * time.Minute).Format(time.RFC3339),
+			SelectedProviderKeyID: "k-cool",
+			BilledTokens:          200,
+		})
+	}
+
+	gw := New(mem, Config{})
+	results := gw.ProbeBenchedCooldowns(httptest.NewRequest(http.MethodPost, "/", nil).Context(), now, false)
+	if len(results) != 1 || !results[0].Recovered {
+		t.Fatalf("expected early recovery for k-cool, got %+v", results)
+	}
+	keys, _ := mem.ListKeys()
+	if keys[0].KeyState != "healthy" {
+		t.Fatalf("expected key state healed to healthy, got %s", keys[0].KeyState)
+	}
+
+	forecasts := gw.ComputeQuotaForecasts(now)
+	if len(forecasts) != 1 || forecasts[0].Source != "header" || !forecasts[0].LowBalance || forecasts[0].EstimatedExhaustionAt == "" {
+		t.Fatalf("unexpected quota forecast: %+v", forecasts)
 	}
 }

@@ -68,8 +68,10 @@ func (g *Gateway) RegisterAdmin(mux *http.ServeMux, guard AdminGuardConfig) {
 	mux.HandleFunc("/api/gateway/verify-model-tools", admin(g.handleVerifyModelTools))
 	mux.HandleFunc("/api/gateway/catalog-watch", admin(g.handleCatalogWatch))
 	mux.HandleFunc("/api/gateway/catalog-watch/run", admin(g.handleCatalogWatchRun))
-	mux.HandleFunc("/api/gateway/import-probed", admin(g.handleOnboard501))
-	mux.HandleFunc("/api/gateway/onboard", admin(g.handleOnboard501))
+	mux.HandleFunc("/api/gateway/import-probed", admin(g.handleOnboard))
+	mux.HandleFunc("/api/gateway/onboard", admin(g.handleOnboard))
+	mux.HandleFunc("/api/gateway/cooldown-probe/run", admin(g.handleCooldownProbeRun))
+	mux.HandleFunc("/api/gateway/quota-forecast", admin(g.handleQuotaForecast))
 }
 
 func readBody(r *http.Request) map[string]interface{} {
@@ -197,10 +199,11 @@ func (g *Gateway) handleOverview(w http.ResponseWriter, r *http.Request) {
 		avg = sum / len(logs)
 	}
 	adaptiveOut := g.adaptiveOverview(aliases, enabled)
+	forecastsOut := g.ComputeQuotaForecasts(time.Now().UTC())
 	writeJSON(w, 200, map[string]interface{}{
 		"config": cfg, "providerKeys": keysOut, "catalogWatch": g.getCatalogWatchState(),
 		"routes": routesOut, "tokens": tokenOut, "aliases": aliasOut, "logs": logs,
-		"adaptive": adaptiveOut,
+		"adaptive": adaptiveOut, "quotaForecasts": forecastsOut,
 		"stats": map[string]interface{}{"totalRequests": totalReq, "totalTokens": totalTok, "avgLatencyMs": avg, "activeTokensCount": activeCount, "rssMb": 0, "agentPool": map[string]interface{}{}},
 	})
 }
@@ -248,11 +251,11 @@ func (g *Gateway) handleLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, 200, map[string]interface{}{"logs": logs, "limit": limit, "offset": offset})
 	case http.MethodDelete:
-		// Node clearAuditLogs: MemStore clears by dropping audit; SQLite
-		// implementation deletes all rows via a dedicated path below.
-		// This handler uses the store interface; if the store does not
-		// support clear, it is a documented gap (admin-only, low use).
-		writeJSON(w, 501, map[string]interface{}{"error": "clear audit logs is not implemented in the Go backend yet"})
+		if err := g.Store.ClearAudit(); err != nil {
+			writeJSON(w, 500, map[string]interface{}{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]interface{}{"ok": true})
 	default:
 		writeJSON(w, 405, map[string]interface{}{"error": "method not allowed"})
 	}
@@ -516,7 +519,33 @@ func (g *Gateway) handleRouteByID(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.HasSuffix(rest, "/verify-tools") && r.Method == http.MethodPost {
-		writeJSON(w, 501, map[string]interface{}{"error": "route verify-tools is not implemented in the Go backend yet"})
+		id := strings.TrimSuffix(rest, "/verify-tools")
+		routes, _ := g.Store.ListRoutes()
+		var found *scheduler.Route
+		for i := range routes {
+			if routes[i].ID == id {
+				found = &routes[i]
+				break
+			}
+		}
+		if found == nil {
+			writeJSON(w, 404, map[string]interface{}{"error": "Route not found"})
+			return
+		}
+		baseURL, apiKey, _ := g.resolveKeyCredentials(found.ProviderKeyID, found.ID)
+		if baseURL == "" {
+			baseURL = found.BaseURL
+		}
+		modelToTest := found.UpstreamModel
+		if modelToTest == "" {
+			modelToTest = found.ModelID
+		}
+		status, res := g.verifyModelTools(r.Context(), baseURL, apiKey, modelToTest, true)
+		if sup, _ := res["supported"].(bool); sup {
+			found.SupportsTools = true
+			_ = g.Store.UpsertRoute(*found)
+		}
+		writeJSON(w, status, res)
 		return
 	}
 	id := rest
@@ -740,10 +769,7 @@ func (g *Gateway) handleDiagnostics(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]interface{}{"error": "method not allowed"})
 		return
 	}
-	routes, _ := g.Store.ListRoutes()
-	keys, _ := g.Store.ListKeys()
-	aliases, _ := g.Store.ListAliases()
-	writeJSON(w, 200, map[string]interface{}{"routeCount": len(routes), "keyCount": len(keys), "aliasCount": len(aliases), "orphanedRoutes": []interface{}{}, "staleAliases": []interface{}{}, "cleanupChecklist": []interface{}{}, "note": "Full Node diagnostics checklist wording is a later PR; counts above are real."})
+	writeJSON(w, 200, g.computeDiagnostics())
 }
 
 func (g *Gateway) handleDiagnosticsCleanup(w http.ResponseWriter, r *http.Request) {
@@ -898,12 +924,37 @@ func (g *Gateway) handleVerifyModelTools(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, status, res)
 }
 
-func (g *Gateway) handleOnboard501(w http.ResponseWriter, r *http.Request) {
+func (g *Gateway) handleCooldownProbeRun(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]interface{}{"error": "method not allowed"})
 		return
 	}
-	writeJSON(w, 501, map[string]interface{}{"error": "Onboard batch import is not implemented in the Go backend yet"})
+	body := readBody(r)
+	force := true
+	if v, ok := body["force"].(bool); ok {
+		force = v
+	}
+	results := g.ProbeBenchedCooldowns(r.Context(), time.Now().UTC(), force)
+	recovered := 0
+	for _, res := range results {
+		if res.Recovered {
+			recovered++
+		}
+	}
+	writeJSON(w, 200, map[string]interface{}{
+		"probedCount":    len(results),
+		"recoveredCount": recovered,
+		"results":        results,
+	})
+}
+
+func (g *Gateway) handleQuotaForecast(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, 405, map[string]interface{}{"error": "method not allowed"})
+		return
+	}
+	forecasts := g.ComputeQuotaForecasts(time.Now().UTC())
+	writeJSON(w, 200, map[string]interface{}{"forecasts": forecasts})
 }
 
 // SSRF guard for probe: refuse private, loopback, link-local,
