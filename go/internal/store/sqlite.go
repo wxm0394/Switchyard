@@ -442,3 +442,8 @@ func (s *SQLiteStore) IncrementTokenUsage(tokenID string, billed int) error {
 
 var _ = fmt.Sprintf
 var _ = strings.TrimSpace
+
+func (s *SQLiteStore) ClearAudit() error {
+	_, err := s.db.Exec(`DELETE FROM audit_logs`)
+	return err
+}

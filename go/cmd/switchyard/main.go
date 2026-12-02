@@ -131,6 +131,9 @@ func main() {
 		Mask: crypto.Mask,
 	}
 	gw.Kaggle.Start(context.Background())
+	if os.Getenv("COOLDOWN_PROBE_DISABLED") != "1" {
+		gw.StartCooldownProbeLoop(context.Background())
+	}
 	if enrolled := gw.AutoEnrollVerifiedRoutes(); len(enrolled) > 0 {
 		log.Printf("[AUTO-ENROLL] startup enrolled %d route(s) into aliases", len(enrolled))
 	}

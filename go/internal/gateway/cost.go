@@ -5,6 +5,8 @@ import (
 	"math"
 	"sort"
 	"time"
+
+	"github.com/wxm0394/Switchyard/internal/store"
 )
 
 const DefaultHistoryDBPath = "/opt/switchyard-history/audit_history.db"
@@ -225,4 +227,119 @@ func QueryCostSummary(db *sql.DB, tableName string, rangeParam string, nowUTC ti
 	}
 
 	return resp, nil
+}
+
+// summarizeStoreAuditCost computes a CostSummaryResponse directly from the live
+// Store audit log slice when the external audit_history.db is not present.
+func summarizeStoreAuditCost(logs []store.AuditRow, rangeParam string, nowUTC time.Time) CostSummaryResponse {
+	normalizedRange, cutoffUTC := cstCutoffUTC(nowUTC, rangeParam)
+	cutoffISO := cutoffUTC.Format(time.RFC3339)
+
+	resp := CostSummaryResponse{
+		Range:    normalizedRange,
+		ByModel:  []CostModelBreakdown{},
+		ByDay:    []CostDayBreakdown{},
+		ByClient: []CostClientBreakdown{},
+		Note:     "参考价，按市价估算，非实际扣费（来自实时审计日志）",
+	}
+
+	type agg struct {
+		cost   float64
+		tokens int64
+		reqs   int64
+	}
+	byModel := map[string]*agg{}
+	byDay := map[string]*agg{}
+	byClient := map[string]*agg{}
+	cstZone := time.FixedZone("CST", 8*3600)
+
+	var totalCost float64
+	for _, l := range logs {
+		if l.CostUSD == nil || l.Timestamp < cutoffISO {
+			continue
+		}
+		c := *l.CostUSD
+		tok := int64(l.BilledTokens)
+		totalCost += c
+		resp.TotalTokens += tok
+		resp.TotalRequests++
+
+		mID := l.SelectedModelID
+		if mID == "" {
+			mID = l.RequestedModel
+		}
+		if mID == "" {
+			mID = "unknown"
+		}
+		if byModel[mID] == nil {
+			byModel[mID] = &agg{}
+		}
+		byModel[mID].cost += c
+		byModel[mID].tokens += tok
+		byModel[mID].reqs++
+
+		dayStr := l.Timestamp
+		if len(dayStr) >= 10 {
+			dayStr = dayStr[:10]
+		}
+		if ts, err := time.Parse(time.RFC3339, l.Timestamp); err == nil {
+			dayStr = ts.In(cstZone).Format("2006-01-02")
+		}
+		if byDay[dayStr] == nil {
+			byDay[dayStr] = &agg{}
+		}
+		byDay[dayStr].cost += c
+		byDay[dayStr].tokens += tok
+		byDay[dayStr].reqs++
+
+		clName := l.ClientTokenName
+		if clName == "" {
+			clName = "默认客户端令牌"
+		}
+		if byClient[clName] == nil {
+			byClient[clName] = &agg{}
+		}
+		byClient[clName].cost += c
+		byClient[clName].tokens += tok
+		byClient[clName].reqs++
+	}
+
+	resp.TotalCostUSD = roundUSD2(totalCost)
+	for mID, a := range byModel {
+		pInfo, _ := LookupModelPrice(mID)
+		rc := roundUSD2(a.cost)
+		resp.ByModel = append(resp.ByModel, CostModelBreakdown{
+			ModelID:   mID,
+			CostUSD:   &rc,
+			Tokens:    a.tokens,
+			Requests:  a.reqs,
+			Estimated: pInfo.Estimated,
+		})
+	}
+	sort.Slice(resp.ByModel, func(i, j int) bool {
+		return *resp.ByModel[i].CostUSD > *resp.ByModel[j].CostUSD
+	})
+	for d, a := range byDay {
+		resp.ByDay = append(resp.ByDay, CostDayBreakdown{
+			Date:     d,
+			CostUSD:  roundUSD2(a.cost),
+			Tokens:   a.tokens,
+			Requests: a.reqs,
+		})
+	}
+	sort.Slice(resp.ByDay, func(i, j int) bool {
+		return resp.ByDay[i].Date < resp.ByDay[j].Date
+	})
+	for cl, a := range byClient {
+		resp.ByClient = append(resp.ByClient, CostClientBreakdown{
+			ClientTokenName: cl,
+			CostUSD:         roundUSD2(a.cost),
+			Tokens:          a.tokens,
+			Requests:        a.reqs,
+		})
+	}
+	sort.Slice(resp.ByClient, func(i, j int) bool {
+		return resp.ByClient[i].CostUSD > resp.ByClient[j].CostUSD
+	})
+	return resp
 }

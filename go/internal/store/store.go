@@ -173,6 +173,7 @@ type Store interface {
 	UpdateCircuit(routeID, state, opensUntil string, timeouts, fivexx int) error
 	AddAudit(row AuditRow) error
 	ListAudit(limit, offset int) ([]AuditRow, error)
+	ClearAudit() error
 	UpsertKey(k scheduler.ProviderKey) error
 	DeleteKey(id string) error
 	UpsertRoute(r scheduler.Route) error
@@ -626,3 +627,10 @@ func boolToInt(b bool) int {
 	return 0
 }
 func intToBool(v int) bool { return v != 0 }
+
+func (m *MemStore) ClearAudit() error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.audit = nil
+	return nil
+}

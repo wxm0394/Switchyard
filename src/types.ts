@@ -237,11 +237,68 @@ export interface CatalogWatchState {
   freeVendors?: CatalogWatchVendor[];
 }
 
+export interface QuotaForecastEntry {
+  keyId: string;
+  providerName: string;
+  providerType: string;
+  metric: string;
+  used: number | null;
+  remaining: number | null;
+  limit: number | null;
+  remainingPct: number | null;
+  resetAt?: string;
+  lowBalance: boolean;
+  ratePerMin: number | null;
+  estimatedExhaustionAt?: string;
+  source: string;
+}
+
+export interface CostSummaryState {
+  range: string;
+  total_cost_usd: number;
+  total_tokens: number;
+  total_requests: number;
+  by_model: Array<{
+    model_id: string;
+    cost_usd: number | null;
+    tokens: number;
+    requests: number;
+    estimated?: boolean;
+  }>;
+  by_day: Array<{
+    date: string;
+    cost_usd: number;
+    tokens: number;
+    requests: number;
+  }>;
+  by_client: Array<{
+    client_token_name: string;
+    cost_usd: number;
+    tokens: number;
+    requests: number;
+  }>;
+  note: string;
+}
+
+export interface GatewayDiagnosticsState {
+  routeCount: number;
+  keyCount: number;
+  aliasCount: number;
+  orphanedRoutes: Array<{ id: string; modelId: string; reason: string }>;
+  orphanedKeys?: Array<{ id: string; name: string; keyMask: string; reason: string }>;
+  staleAliases: Array<{ id: string; alias: string; missingTargets: string[] }>;
+  duplicateModelIds?: string[];
+  cleanupChecklist: Array<{ kind: string; targetId: string; label: string }>;
+}
+
 export interface SwitchyardState {
   version: string;
   gatewayUrl: string;
   adaptive?: AdaptiveOverviewState;
   catalogWatch?: CatalogWatchState;
+  quotaForecasts?: QuotaForecastEntry[];
+  costSummary?: CostSummaryState | null;
+  diagnostics?: GatewayDiagnosticsState | null;
   profiles: { id: string; name: string; description: string; agentModels: Record<string, string> }[];
   agents: AgentItem[];
   providers: ProviderItem[];
