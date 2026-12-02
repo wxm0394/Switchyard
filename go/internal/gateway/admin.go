@@ -196,9 +196,11 @@ func (g *Gateway) handleOverview(w http.ResponseWriter, r *http.Request) {
 		}
 		avg = sum / len(logs)
 	}
+	adaptiveOut := g.adaptiveOverview(aliases, enabled)
 	writeJSON(w, 200, map[string]interface{}{
 		"config": cfg, "providerKeys": keysOut, "catalogWatch": map[string]interface{}{"status": "not_implemented_in_go_phase3"},
 		"routes": routesOut, "tokens": tokenOut, "aliases": aliasOut, "logs": logs,
+		"adaptive": adaptiveOut,
 		"stats": map[string]interface{}{"totalRequests": totalReq, "totalTokens": totalTok, "avgLatencyMs": avg, "activeTokensCount": activeCount, "rssMb": 0, "agentPool": map[string]interface{}{}},
 	})
 }

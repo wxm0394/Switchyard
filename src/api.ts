@@ -1,4 +1,5 @@
 import type {
+  AdaptiveOverviewState,
   AgentItem,
   AgentSessionItem,
   MaskingRecord,
@@ -162,6 +163,7 @@ export interface GoOverviewResponse {
     PreviewPrompt: string;
     RequestedModel: string;
   }>;
+  adaptive?: AdaptiveOverviewState;
   stats: {
     totalRequests: number;
     totalTokens: number;
@@ -257,11 +259,19 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
     };
   });
 
+  const adaptiveState: AdaptiveOverviewState = overview.adaptive || {
+    mode: 'off',
+    active: false,
+    arms: [],
+    pools: {},
+  };
+
   const groups: RoutingGroup[] = (overview.aliases || []).map((a) => ({
     id: a.alias,
     name: a.description || a.alias,
     routing: 'rotate',
     members: a.targetModels || [],
+    adaptiveWeights: adaptiveState.pools?.[a.alias] || [],
     rules: [
       {
         use: `${a.poolStatus} (${a.verifiedTargets?.length || 0} verified, ${a.untestedTargets?.length || 0} untested, ${a.failedTargets?.length || 0} failed)`,
@@ -382,6 +392,7 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
   return {
     version: 'Go Gateway',
     gatewayUrl: origin,
+    adaptive: adaptiveState,
     profiles,
     agents,
     providers,
