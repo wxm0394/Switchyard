@@ -37,6 +37,8 @@ import {
   previewMaskingLocal,
   refreshKaggleNow,
   resetGatewayRoute,
+  runCatalogWatchNow,
+  verifyRouteTools,
   sendGatewayChat,
   setStoredAdminPassword,
 } from './api';
@@ -121,6 +123,9 @@ export default function App() {
   } | null>(null);
 
   const [refreshingQuota, setRefreshingQuota] = useState<string | null>(null);
+  const [verifyingRoute, setVerifyingRoute] = useState<string | null>(null);
+  const [toolVerifyMsg, setToolVerifyMsg] = useState<Record<string, string>>({});
+  const [runningCatalogWatch, setRunningCatalogWatch] = useState(false);
   const [usageTab, setUsageTab] = useState<'allowances' | 'ledger' | 'masking'>('allowances');
   const [apiError, setApiError] = useState<string | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
@@ -253,6 +258,38 @@ export default function App() {
       await loadState();
     } catch (err) {
       setApiError(err instanceof Error ? err.message : 'Failed to reset route');
+    }
+  };
+
+  const handleVerifyTools = async (routeId: string, modelId: string, baseUrl: string) => {
+    setVerifyingRoute(routeId);
+    try {
+      const res = await verifyRouteTools(routeId, modelId, baseUrl);
+      setToolVerifyMsg((prev) => ({
+        ...prev,
+        [routeId]: res.supported
+          ? `Tools OK (${res.latencyMs}ms${res.roundtripVerified ? ' · roundtrip pass' : ''})`
+          : `Tools Fail: ${res.error || 'no tool_calls'}`,
+      }));
+    } catch (err) {
+      setToolVerifyMsg((prev) => ({
+        ...prev,
+        [routeId]: err instanceof Error ? err.message : 'Verify failed',
+      }));
+    } finally {
+      setVerifyingRoute(null);
+    }
+  };
+
+  const handleRunCatalogWatch = async () => {
+    setRunningCatalogWatch(true);
+    try {
+      const cw = await runCatalogWatchNow();
+      setState((prev) => (prev ? { ...prev, catalogWatch: cw } : prev));
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Catalog watch failed');
+    } finally {
+      setRunningCatalogWatch(false);
     }
   };
 
@@ -942,9 +979,46 @@ export default function App() {
 
               {/* Providers List */}
               <div className="space-y-3">
-                <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                  Configured Routes ({state.providers.length})
-                </h2>
+                <div className="flex items-center justify-between">
+                  <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
+                    Configured Routes ({state.providers.length})
+                  </h2>
+                  <button
+                    onClick={handleRunCatalogWatch}
+                    disabled={runningCatalogWatch}
+                    className="text-xs px-3 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${runningCatalogWatch ? 'animate-spin' : ''}`} />
+                    {runningCatalogWatch ? 'Scanning Catalogs…' : 'Run Catalog Watch'}
+                  </button>
+                </div>
+                {state.catalogWatch && (
+                  <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-3.5 space-y-2 text-xs">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold text-zinc-200">
+                        Catalog Watch ({state.catalogWatch.status}) · Checked {state.catalogWatch.totalProvidersChecked || 0} provider(s), {state.catalogWatch.totalModelsDiscovered || 0} model(s)
+                      </span>
+                      {state.catalogWatch.lastCheckAt && (
+                        <span className="font-mono text-[11px] text-zinc-500">
+                          Last check: {state.catalogWatch.lastCheckAt}
+                        </span>
+                      )}
+                    </div>
+                    {state.catalogWatch.suggestions && state.catalogWatch.suggestions.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5">
+                        {state.catalogWatch.suggestions.slice(0, 6).map((s, idx) => (
+                          <span
+                            key={idx}
+                            title={s.detail}
+                            className="text-[11px] font-mono px-2 py-0.5 rounded bg-zinc-800/80 text-zinc-300"
+                          >
+                            {s.kind === 'unconfigured_route' ? `+ ${s.modelId}` : s.title}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                   {state.providers.map((p) => (
                     <div
@@ -1024,6 +1098,13 @@ export default function App() {
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button
+                            onClick={() => handleVerifyTools(p.id, p.models[0] || '', p.baseUrl)}
+                            disabled={verifyingRoute === p.id}
+                            className="text-[11px] px-2 py-1 rounded bg-sky-500/15 hover:bg-sky-500/25 text-sky-300 border border-sky-500/30 cursor-pointer"
+                          >
+                            {verifyingRoute === p.id ? 'Testing…' : 'Verify Tools'}
+                          </button>
+                          <button
                             onClick={() => handleToggleRoute(p.id, !p.keys[0]?.off)}
                             className="text-[11px] px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
                           >
@@ -1037,6 +1118,11 @@ export default function App() {
                           </button>
                         </div>
                       </div>
+                      {toolVerifyMsg[p.id] && (
+                        <div className="text-[11px] font-mono px-2.5 py-1 rounded bg-[#0e1015] border border-zinc-800 text-sky-300">
+                          {toolVerifyMsg[p.id]}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
