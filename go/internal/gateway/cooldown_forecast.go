@@ -249,10 +249,87 @@ func (g *Gateway) ComputeQuotaForecasts(now time.Time) []QuotaForecastEntry {
 	return out
 }
 
+// cooldownProbeDispatcherModel maps a provider key ID to the route model_id
+// that serves as that key's dedicated probe ("dispatcher") model. The probe
+// sends its minimal chat completion through this model so probe traffic never
+// touches a production model: idle routes are used where one exists, else the
+// lightest route on the key, and the LNR production line is never a probe
+// model. The map picks WHICH route to probe with; the route row in the DB
+// supplies the exact upstream model string (see resolveCooldownProbeModel).
+var cooldownProbeDispatcherModel = map[string]string{
+	"pkey-1792990020820-wagy":   "google/gemini-3.5-flash-lite",           // Kaggle: idle route
+	"pkey-1793148878560-1725":   "models/gemini-2.5-flash",                // doorman: idle route
+	"pkey-1793250719282-n6nd":   "nemotron-3-nano:30b",                    // LLM7.io: idle route
+	"pkey-1793101888930-pdls":   "nvidia/nemotron-3.5-lightning-30b-a3b",  // nvidia: only route
+	"pkey-1793157644318-uqt0":   "DeepSeek-V4-Flash",                      // developer.amd: only route
+	"pkey-1793199094028-edix":   "nvidia/nemotron-3-ultra-550b-a55b",      // requesty: only route
+	"pkey-1793270067738-qvem":   "zai-glm-4.7-flash",                      // Zai: only route
+	"pkey-1793257267232-5612":   "qwen2.5-coder-14b",                      // Kaggle GPU: only route
+	"pkey-req_1a4c5ce757d981de": "deepseek-v4.1-flash-free",               // 100milionseek: only route
+	"pkey-req_8f221d94a6cd3219": "gpt-6-luna",                             // coarena: only route
+	"pkey-req_9fdd29093d3308af": "deepseek-v4.1-flash",                    // zro: only route
+	"pkey-req_bc218fea358d289b": "lebrel/deepseek-v4.1-flash-uncensored",  // lebrel: only route (paid; a probe costs a few tokens)
+	"pkey-req_c974cdd771638016": "ZhipuAI/GLM-5.2",                        // ModelScope: only route
+	"pkey-req_49dbb889d790ece3": "nvidia/nemotron-3-ultra-550b-a55b:free", // kilo: only route
+	"pkey-1793201840120-4clb":   "command-a-03-2025",                      // cohere: NOT cohere-transcribe-03-2026 (transcribe cannot take chat completions)
+	"pkey-1793103556023-40jl":   "nvidia/nemotron-3.5-lightning:free",     // openrouter: NOT openrouter/z-ai/glm-5.3-flash (LNR production line)
+	"pkey-req_0877217b88dce46a": "mistralai/codestral-2508",               // xkiro: lighter of the two routes
+	"pkey-req_4365283918a76742": "google/gemini-2.5-flash",                // vercel
+	"pkey-req_7d256211d14f71fd": "deepseek/deepseek-v4-flash-free",        // orcarouter
+	"pkey-req_e926133cf7fa13f1": "z-ai/glm-5.3:free",                      // numes: NOT z-ai/glm-5.3 (that route is disabled)
+}
+
+// cooldownProbeExcludedKeys are keys the probe loop never probes. Merkium's
+// ganymede-1.1 is too slow for the 60s loop tick (measured first token ~62s,
+// total 63-69s per call, past both the tick and the gateway's 45s stream
+// timeout); such a key heals only when its cooldown expires.
+var cooldownProbeExcludedKeys = map[string]bool{
+	"pkey-req_5854ae57cff3cf09": true, // merkium / ganymede-1.1
+}
+
+// resolveCooldownProbeModel picks the model to probe a key with: the mapped
+// dispatcher route for the key when it exists, else the first enabled route
+// on the key. It returns the route's upstream model — what the upstream
+// actually expects — which usually equals the model_id, but not always: the
+// Zai route's model_id is "zai-glm-4.7-flash" while its upstream model is
+// "glm-4.7-flash", and sending the model_id would fail with model-not-found.
+// Returns "" when the key has no usable route (caller then skips the probe).
+func resolveCooldownProbeModel(keyID string, routes []scheduler.Route) string {
+	pick := func(rt scheduler.Route) string {
+		if m := strings.TrimSpace(rt.UpstreamModel); m != "" {
+			return m
+		}
+		return strings.TrimSpace(rt.ModelID)
+	}
+	if want, ok := cooldownProbeDispatcherModel[keyID]; ok {
+		for _, rt := range routes {
+			if rt.ProviderKeyID == keyID && rt.ModelID == want {
+				return pick(rt)
+			}
+		}
+	}
+	for _, rt := range routes {
+		if rt.ProviderKeyID == keyID && rt.Enabled {
+			return pick(rt)
+		}
+	}
+	return ""
+}
+
 // ProbeBenchedCooldowns ports freellmapi's cooldown-probe.ts:
 // scans keys in "cooldown" state, checks if at least 50% of the cooldown
-// has elapsed (or force==true) with >=60s remaining, and probes /models
-// to clear the cooldown early when the upstream has recovered.
+// has elapsed (or force==true) with >=60s remaining, and probes the key with
+// a minimal chat completion through its dispatcher model to clear the
+// cooldown early when the upstream has genuinely recovered.
+//
+// The probe is a real chat completion, not GET /models: a 200 from /models
+// only proves the provider's model list is reachable, not that chat quota is
+// back, so the old probe falsely recovered still-exhausted keys (which then
+// 429'd on real traffic). The probe calls the upstream directly with the
+// decrypted key — it never goes through gateway routing, so it cannot trip
+// production circuit breakers, shift adaptive weights, or write audit/cost
+// rows. Only an HTTP 200 with a non-empty completion counts as recovered;
+// 429 / 5xx / timeout / empty completion leave the key in cooldown.
 func (g *Gateway) ProbeBenchedCooldowns(ctx context.Context, now time.Time, force bool) []CooldownProbeResult {
 	keys, _ := g.Store.ListKeys()
 	routes, _ := g.Store.ListRoutes()
@@ -262,9 +339,6 @@ func (g *Gateway) ProbeBenchedCooldowns(ctx context.Context, now time.Time, forc
 	client := &http.Client{Timeout: 10 * time.Second}
 
 	for _, k := range keys {
-		if probedCount >= CooldownMaxProbesPerPass {
-			break
-		}
 		if k.KeyState != "cooldown" || k.CooldownUntil == "" {
 			continue
 		}
@@ -298,6 +372,25 @@ func (g *Gateway) ProbeBenchedCooldowns(ctx context.Context, now time.Time, forc
 			}
 		}
 
+		// Keys excluded from the probe heal only when their cooldown expires;
+		// probing them would always fail (too slow for the loop tick) and must
+		// not consume one of the 3 probe slots. The expiry branch above still
+		// heals them, via the loop or a manual run. This check sits before
+		// the probe-budget break below so an excluded key is always reported
+		// as skipped, no matter how many probes already ran this pass.
+		if cooldownProbeExcludedKeys[k.ID] {
+			results = append(results, CooldownProbeResult{
+				KeyID: k.ID, ProviderName: k.Name, Recovered: false,
+				Reason:   "skipped: key excluded from cooldown probe (dispatcher model too slow for the loop); heals on cooldown expiry",
+				ProbedAt: now.UTC().Format(time.RFC3339),
+			})
+			continue
+		}
+
+		if probedCount >= CooldownMaxProbesPerPass {
+			break
+		}
+
 		baseURL := strings.TrimSpace(k.BaseURL)
 		if baseURL == "" {
 			for _, rt := range routes {
@@ -320,22 +413,31 @@ func (g *Gateway) ProbeBenchedCooldowns(ctx context.Context, now time.Time, forc
 			}
 		}
 
-		probedCount++
-		modelsURL := strings.TrimRight(baseURL, "/") + "/models"
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, modelsURL, nil)
-		if err != nil {
+		// No usable route means no model to probe with; leave in cooldown.
+		probeModel := resolveCooldownProbeModel(k.ID, routes)
+		if probeModel == "" {
 			continue
 		}
-		if strings.TrimSpace(apiKey) != "" {
-			req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(apiKey))
-		}
-		resp, err := client.Do(req)
-		if err == nil {
-			g.ObserveUpstreamRateLimitHeaders(k.ID, resp.Header)
-			resp.Body.Close()
-		}
 
-		if err == nil && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		probedCount++
+		chatURL := strings.TrimRight(baseURL, "/") + "/chat/completions"
+		payload := map[string]interface{}{
+			"model":      probeModel,
+			"stream":     false,
+			"max_tokens": 20,
+			"messages":   []map[string]interface{}{{"role": "user", "content": "Reply with exactly: ok"}},
+		}
+		probeResp, _, _, probeHdr, probeErr := doProbeChat(ctx, client, chatURL, apiKey, payload)
+		if probeHdr != nil {
+			g.ObserveUpstreamRateLimitHeaders(k.ID, probeHdr)
+		}
+		// Only a 200 with a real, non-empty completion proves chat quota is
+		// back. Anything else — 429, 5xx, timeout, invalid JSON, or an empty
+		// completion — leaves the key in cooldown.
+		recovered := probeErr == nil && probeResp != nil && len(probeResp.Choices) > 0 &&
+			strings.TrimSpace(probeContentText(probeResp.Choices[0].Message.Content)) != ""
+
+		if recovered {
 			// Early recovery! Clear key cooldown and heal any routes using this key.
 			_ = g.Store.UpdateKeyState(k.ID, "healthy", "", false)
 			_ = g.Store.ResetKey429(k.ID)
@@ -350,7 +452,7 @@ func (g *Gateway) ProbeBenchedCooldowns(ctx context.Context, now time.Time, forc
 			g.forecastMu.Unlock()
 			results = append(results, CooldownProbeResult{
 				KeyID: k.ID, ProviderName: k.Name, Recovered: true,
-				Reason: "GET /models returned 200 OK; cooldown cleared early", ProbedAt: now.UTC().Format(time.RFC3339),
+				Reason: "chat probe returned a valid completion; cooldown cleared early", ProbedAt: now.UTC().Format(time.RFC3339),
 			})
 		} else {
 			// Failed probe: exponential backoff (2m, 4m, 8m, max 15m), never extend original cooldown
@@ -369,10 +471,13 @@ func (g *Gateway) ProbeBenchedCooldowns(ctx context.Context, now time.Time, forc
 			g.forecastMu.Unlock()
 
 			reason := "probe failed"
-			if err != nil {
-				reason = err.Error()
-			} else if resp != nil {
-				reason = "HTTP " + strconv.Itoa(resp.StatusCode)
+			if probeErr != nil {
+				reason = probeErr.Error()
+			} else {
+				reason = "chat probe returned no completion"
+			}
+			if len(reason) > 200 {
+				reason = reason[:200]
 			}
 			results = append(results, CooldownProbeResult{
 				KeyID: k.ID, ProviderName: k.Name, Recovered: false,
