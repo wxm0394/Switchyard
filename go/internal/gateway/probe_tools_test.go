@@ -2,6 +2,7 @@ package gateway
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -271,10 +272,26 @@ func TestCooldownEarlyRecoveryAndHeaderQuotaForecast(t *testing.T) {
 	allowLoopbackProbeForTest = true
 	defer func() { allowLoopbackProbeForTest = prev }()
 
+	// The probe must be a minimal chat completion, not GET /models.
+	var probeReq struct {
+		Model     string `json:"model"`
+		Stream    bool   `json:"stream"`
+		MaxTokens int    `json:"max_tokens"`
+		Messages  []struct {
+			Role    string `json:"role"`
+			Content string `json:"content"`
+		} `json:"messages"`
+	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Ratelimit-Limit-Requests", "1000")
 		w.Header().Set("X-Ratelimit-Remaining-Requests", "50")
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/chat/completions" && r.Method == http.MethodPost {
+			body, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(body, &probeReq)
+			_, _ = w.Write([]byte(`{"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"ok"}}]}`))
+			return
+		}
 		_, _ = w.Write([]byte(`{"data":[{"id":"m1"}]}`))
 	}))
 	defer srv.Close()
@@ -286,6 +303,10 @@ func TestCooldownEarlyRecoveryAndHeaderQuotaForecast(t *testing.T) {
 	_ = mem.UpsertKey(scheduler.ProviderKey{
 		ID: "k-cool", Name: "CooledProvider", ProviderType: "openai-compatible",
 		KeyState: "cooldown", CooldownUntil: until, BaseURL: srv.URL + "/v1",
+	})
+	_ = mem.UpsertRoute(scheduler.Route{
+		ID: "r-cool", ProviderKeyID: "k-cool", ModelID: "test-model", UpstreamModel: "test-model",
+		BaseURL: srv.URL + "/v1", Enabled: true, RouteState: "cooldown", CircuitState: "open",
 	})
 	for i := 0; i < 5; i++ {
 		_ = mem.AddAudit(store.AuditRow{
@@ -301,9 +322,18 @@ func TestCooldownEarlyRecoveryAndHeaderQuotaForecast(t *testing.T) {
 	if len(results) != 1 || !results[0].Recovered {
 		t.Fatalf("expected early recovery for k-cool, got %+v", results)
 	}
+	if probeReq.Model != "test-model" || probeReq.Stream || probeReq.MaxTokens != 20 ||
+		len(probeReq.Messages) != 1 || probeReq.Messages[0].Role != "user" ||
+		probeReq.Messages[0].Content != "Reply with exactly: ok" {
+		t.Fatalf("unexpected probe request: %+v", probeReq)
+	}
 	keys, _ := mem.ListKeys()
 	if keys[0].KeyState != "healthy" {
 		t.Fatalf("expected key state healed to healthy, got %s", keys[0].KeyState)
+	}
+	routes, _ := mem.ListRoutes()
+	if routes[0].RouteState != "healthy" || routes[0].CircuitState != "closed" {
+		t.Fatalf("expected route healed (healthy/closed), got %s/%s", routes[0].RouteState, routes[0].CircuitState)
 	}
 
 	forecasts := gw.ComputeQuotaForecasts(now)

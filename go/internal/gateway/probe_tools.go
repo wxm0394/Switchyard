@@ -103,14 +103,14 @@ func probeContentText(v interface{}) string {
 	return ""
 }
 
-func doProbeChat(ctx context.Context, client *http.Client, endpoint, apiKey string, payload map[string]interface{}) (*probeChatResponse, int, string, error) {
+func doProbeChat(ctx context.Context, client *http.Client, endpoint, apiKey string, payload map[string]interface{}) (*probeChatResponse, int, string, http.Header, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return nil, 0, "", err
+		return nil, 0, "", nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw))
 	if err != nil {
-		return nil, 0, "", err
+		return nil, 0, "", nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if strings.TrimSpace(apiKey) != "" {
@@ -118,21 +118,23 @@ func doProbeChat(ctx context.Context, client *http.Client, endpoint, apiKey stri
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, "", err
+		return nil, 0, "", nil, err
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// Headers are returned even on error: 429s carry the rate-limit
+	// observations the quota forecast needs.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, resp.StatusCode, string(body), fmt.Errorf("upstream HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+		return nil, resp.StatusCode, string(body), resp.Header, fmt.Errorf("upstream HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	var parsed probeChatResponse
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		return nil, resp.StatusCode, string(body), fmt.Errorf("invalid JSON response from upstream: %w", err)
+		return nil, resp.StatusCode, string(body), resp.Header, fmt.Errorf("invalid JSON response from upstream: %w", err)
 	}
 	if parsed.Error != nil && parsed.Error.Message != "" {
-		return &parsed, resp.StatusCode, string(body), fmt.Errorf("upstream error: %s", parsed.Error.Message)
+		return &parsed, resp.StatusCode, string(body), resp.Header, fmt.Errorf("upstream error: %s", parsed.Error.Message)
 	}
-	return &parsed, resp.StatusCode, string(body), nil
+	return &parsed, resp.StatusCode, string(body), resp.Header, nil
 }
 
 // verifyModelTools runs Agent2API's tool_call (with strict-prompt retry) and
@@ -162,7 +164,7 @@ func (g *Gateway) verifyModelTools(ctx context.Context, baseURL, apiKey, modelID
 			"tools":       []interface{}{weatherProbeTool},
 			"tool_choice": "auto",
 		}
-		resp, _, _, err := doProbeChat(ctx, client, chatURL, apiKey, payload)
+		resp, _, _, _, err := doProbeChat(ctx, client, chatURL, apiKey, payload)
 		if err != nil {
 			return 200, map[string]interface{}{
 				"supported": false,
@@ -253,7 +255,7 @@ func (g *Gateway) verifyModelTools(ctx context.Context, baseURL, apiKey, modelID
 			{"role": "user", "content": "根据上面的工具结果，用一句话告诉我北京天气。"},
 		},
 	}
-	rtResp, _, _, rtErr := doProbeChat(ctx, client, chatURL, apiKey, roundtripPayload)
+	rtResp, _, _, _, rtErr := doProbeChat(ctx, client, chatURL, apiKey, roundtripPayload)
 	out["latencyMs"] = int(time.Since(start).Milliseconds())
 	if rtErr != nil {
 		out["roundtripVerified"] = false
