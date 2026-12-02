@@ -218,6 +218,9 @@ func TestRouteVerifyToolsAndClearLogsAndDiagnostics(t *testing.T) {
 
 	mem := store.NewMemStore()
 	keyBytes := make([]byte, 32)
+	for i := range keyBytes {
+		keyBytes[i] = byte(i + 3)
+	}
 	enc, _ := crypto.Encrypt(keyBytes, "sk-test")
 	_ = mem.UpsertKey(scheduler.ProviderKey{ID: "k1", Name: "K1", EncryptedKey: enc, KeyState: "healthy", BaseURL: srv.URL + "/v1"})
 	_ = mem.UpsertKey(scheduler.ProviderKey{ID: "k-orphan", Name: "OrphanKey", KeyState: "healthy"})
