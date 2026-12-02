@@ -1049,18 +1049,53 @@ export default function App() {
             <div className="space-y-6">
               <div className="flex items-center justify-between">
                 <div>
-                  <h1 className="text-base font-semibold text-zinc-100">Aliases &amp; Live Stage</h1>
+                  <h1 className="text-base font-semibold text-zinc-100">Aliases &amp; Multi-Armed-Bandit Live Stage</h1>
                   <p className="text-xs text-zinc-400 mt-0.5">
-                    Aliases coder / fast / reasoning / vision with ordered targets. Weighted rotation 4/3/2/1, quota-aware, size split, Kaggle 60% cap, Groq large-request exclusion, direct-pin bypass. Preview data only.
+                    Aliases coder / fast / reasoning / vision with ordered targets. Base position weights 4/3/2/1 multiplied by discounted Beta-Bernoulli quality and log-latency factors.
                   </p>
                 </div>
-                <button
-                  onClick={() => setShowAddGroup(!showAddGroup)}
-                  className="text-xs px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold flex items-center gap-1.5 transition cursor-pointer"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  New alias
-                </button>
+                <div className="flex items-center gap-2">
+                  <span
+                    className={`text-xs font-mono px-2.5 py-1 rounded-lg border ${
+                      state.adaptive?.mode === 'on'
+                        ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                        : state.adaptive?.mode === 'shadow'
+                        ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                        : 'bg-zinc-800/80 border-zinc-700 text-zinc-400'
+                    }`}
+                  >
+                    MAB: {(state.adaptive?.mode || 'off').toUpperCase()}
+                  </span>
+                  <button
+                    onClick={() => setShowAddGroup(!showAddGroup)}
+                    className="text-xs px-3 py-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold flex items-center gap-1.5 transition cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    New alias
+                  </button>
+                </div>
+              </div>
+
+              <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-zinc-100">
+                    <Activity className="w-4 h-4 text-sky-400" />
+                    <span>Multi-Armed-Bandit Adaptive Rotation Engine</span>
+                    <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-zinc-800 text-sky-300">
+                      mode={state.adaptive?.mode || 'off'}
+                    </span>
+                    <span className="font-mono text-[11px] px-2 py-0.5 rounded bg-zinc-800 text-zinc-300">
+                      learned arms={state.adaptive?.arms?.length || 0}
+                    </span>
+                  </div>
+                  <p className="text-xs text-zinc-400">
+                    {state.adaptive?.mode === 'on'
+                      ? 'Active: dynamic weights (position × qualityMult × latencyMult, clamped to [0.3, 2.0] with 3% probing floor) are actively driving traffic allocation.'
+                      : state.adaptive?.mode === 'shadow'
+                      ? 'Shadow mode: Bandit learns from upstream outcomes and computes dynamic weights below, while live traffic stays on static 4/3/2/1 weights.'
+                      : 'Off: Traffic uses static 4/3/2/1 position weights. Set SWITCHYARD_ADAPTIVE_ROTATION=shadow or on to enable Multi-Armed-Bandit learning.'}
+                  </p>
+                </div>
               </div>
 
               {showAddGroup && (
@@ -1151,14 +1186,68 @@ export default function App() {
                       </div>
                     </div>
 
+                    {g.adaptiveWeights && g.adaptiveWeights.length > 0 && (
+                      <div className="pt-2.5 border-t border-zinc-800/60 space-y-2">
+                        <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                          <span className="uppercase tracking-wider font-semibold">
+                            MAB Dynamic Weights ({state.adaptive?.mode === 'on' ? 'Live Active' : state.adaptive?.mode === 'shadow' ? 'Shadow Computed' : 'Static Baseline'})
+                          </span>
+                          <span className="font-mono text-zinc-500">pos × mult = dynW (share)</span>
+                        </div>
+                        <div className="space-y-1.5">
+                          {g.adaptiveWeights.map((w) => {
+                            const staticPct = Math.round((w.staticShare || 0) * 100);
+                            const adaptivePct = Math.round((w.adaptiveShare || 0) * 100);
+                            const effPct = Math.round((w.effectiveShare || 0) * 100);
+                            return (
+                              <div
+                                key={w.routeId}
+                                className="bg-[#0e1015] border border-zinc-800/80 rounded-lg p-2.5 space-y-1.5 text-xs"
+                              >
+                                <div className="flex items-center justify-between gap-2">
+                                  <div className="flex items-center gap-2 min-w-0">
+                                    <span className="font-mono text-zinc-200 truncate">{w.modelId}</span>
+                                    {w.privateOnly && (
+                                      <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-800 text-amber-300">
+                                        frozen/private
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="font-mono text-[11px] text-zinc-300 shrink-0">
+                                    pos {w.positionWeight.toFixed(1)} × {w.multiplier.toFixed(2)} ={' '}
+                                    <span className="text-sky-300 font-semibold">{w.dynamicWeight.toFixed(2)}</span>{' '}
+                                    <span className="text-emerald-400">({adaptivePct}% vs {staticPct}% static)</span>
+                                  </div>
+                                </div>
+                                <div className="w-full h-1.5 bg-zinc-900 rounded-full overflow-hidden flex">
+                                  <div
+                                    className="bg-sky-500 h-full transition-all"
+                                    style={{ width: `${Math.min(100, Math.max(3, effPct))}%` }}
+                                  />
+                                </div>
+                                <div className="flex items-center justify-between text-[11px] font-mono text-zinc-500">
+                                  <span>
+                                    quality={(w.quality * 100).toFixed(1)}% (opt {(w.optimistic * 100).toFixed(1)}%)
+                                  </span>
+                                  <span>
+                                    qMult={w.qualityMult.toFixed(2)} · latMult={w.latencyMult.toFixed(2)}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
                     {g.rules.length > 0 && (
                       <div className="pt-2 border-t border-zinc-800/60 space-y-1">
-                        <div className="text-[11px] text-zinc-500">Intent &amp; Agent Rules</div>
+                        <div className="text-[11px] text-zinc-500">Pool Health &amp; Verification</div>
                         {g.rules.map((r, i) => (
                           <div key={i} className="text-xs text-zinc-400 flex items-center gap-1.5">
                             <Sparkles className="w-3.5 h-3.5 text-amber-400 shrink-0" />
                             <span>
-                              Route <span className="text-zinc-200">{r.intent || r.agents?.join(', ')}</span> →{' '}
+                              Alias <span className="text-zinc-200">{r.intent || r.agents?.join(', ')}</span> →{' '}
                               <code className="text-sky-300 font-mono">{r.use}</code>
                             </span>
                           </div>
@@ -1713,9 +1802,46 @@ export default function App() {
                     </button>
                   </div>
                   <p className="text-xs text-zinc-400">
-                    Preview only: Kaggle Model Proxy $10/day budget and per-provider daily caps are shown in Daily budgets. The real Kaggle timer refreshes the Model Proxy key before its 2h TTL expiry and keeps the old key on failure.
+                    Kaggle timer status: <code className="text-sky-300 font-mono">{state.settings.kaggleTimerStatus || 'Disabled'}</code>. Refreshes the Model Proxy key before its 2h TTL expiry and keeps the old key on failure.
                   </p>
                 </div>
+              </div>
+
+              <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4 space-y-3">
+                <div className="flex items-center justify-between">
+                  <div className="flex items-center gap-2">
+                    <Activity className="w-4 h-4 text-emerald-400" />
+                    <h2 className="text-sm font-semibold text-zinc-100">
+                      Multi-Armed-Bandit Learned Arms Snapshot (SWITCHYARD_ADAPTIVE_ROTATION={(state.adaptive?.mode || 'off').toUpperCase()})
+                    </h2>
+                  </div>
+                  <span className="text-xs font-mono text-zinc-400">
+                    {state.adaptive?.arms?.length || 0} arm(s) in memory
+                  </span>
+                </div>
+                {state.adaptive?.arms && state.adaptive.arms.length > 0 ? (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                    {state.adaptive.arms.map((arm, idx) => (
+                      <div
+                        key={`${arm.routeId}-${arm.bucket || 'all'}-${idx}`}
+                        className="bg-[#0e1015] border border-zinc-800 rounded-lg p-2.5 flex items-center justify-between text-xs font-mono"
+                      >
+                        <div>
+                          <span className="text-sky-300 font-semibold">{arm.routeId}</span>
+                          <span className="text-zinc-500 ml-2">bucket: {arm.bucket || 'route-level'}</span>
+                        </div>
+                        <div className="text-zinc-300">
+                          S={arm.s.toFixed(2)} · F={arm.f.toFixed(2)}
+                          {arm.latencyMs != null ? ` · ~${arm.latencyMs}ms` : ''}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-zinc-400">
+                    No learned arm evidence recorded yet. When <code>SWITCHYARD_ADAPTIVE_ROTATION</code> is set to <code>shadow</code> or <code>on</code>, per-route discounted successes (S), failures (F), and log-latency means appear here and persist to <code>adaptive_state.json</code>.
+                  </p>
+                )}
               </div>
 
               {/* Live "Try it" Masking Sandbox (/api/masking/preview) */}

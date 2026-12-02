@@ -1,6 +1,7 @@
 package gateway
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -324,5 +325,41 @@ func TestConcurrentRequestsWithAdaptiveOn(t *testing.T) {
 	close(bad)
 	for code := range bad {
 		t.Fatalf("a request failed with %d although two routes are healthy", code)
+	}
+}
+
+func TestOverviewExposesAdaptiveModeAndDynamicWeights(t *testing.T) {
+	ctl := bridge.New(bridge.Options{Mode: bridge.On})
+	gw, _ := adaptiveGateway(t, ctl,
+		fakeRoute{id: "r1", handler: statusHandler(0, 500, `{"error":{"message":"x"}}`)},
+		fakeRoute{id: "r2", handler: okHandler(20 * time.Millisecond)},
+	)
+	for i := 0; i < 10; i++ {
+		chat(gw, plainReq, nil)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/api/gateway/overview", nil)
+	rec := httptest.NewRecorder()
+	gw.handleOverview(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("overview status %d: %s", rec.Code, rec.Body.String())
+	}
+	var payload map[string]interface{}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	ad, ok := payload["adaptive"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing adaptive field in overview: %v", payload)
+	}
+	if ad["mode"] != "on" || ad["active"] != true {
+		t.Fatalf("unexpected adaptive mode/active: %v", ad)
+	}
+	pools, ok := ad["pools"].(map[string]interface{})
+	if !ok {
+		t.Fatalf("missing adaptive.pools: %v", ad)
+	}
+	coderPool, ok := pools["coder"].([]interface{})
+	if !ok || len(coderPool) != 2 {
+		t.Fatalf("unexpected coder pool weights: %v", pools["coder"])
 	}
 }

@@ -79,12 +79,49 @@ export interface RoutingRule {
   intent?: string;
 }
 
+export interface AdaptiveRouteWeight {
+  routeId: string;
+  modelId: string;
+  displayName?: string;
+  privateOnly?: boolean;
+  positionWeight: number;
+  quality: number;
+  optimistic: number;
+  qualityMult: number;
+  latencyMult: number;
+  multiplier: number;
+  dynamicWeight: number;
+  effectiveWeight: number;
+  staticShare: number;
+  adaptiveShare: number;
+  effectiveShare: number;
+}
+
+export interface AdaptiveArmSnapshot {
+  routeId: string;
+  bucket?: string;
+  s: number;
+  f: number;
+  latMean: number;
+  latN: number;
+  latencyMs?: number | null;
+  updatedAt: string;
+}
+
+export interface AdaptiveOverviewState {
+  mode: 'off' | 'shadow' | 'on';
+  active: boolean;
+  arms: AdaptiveArmSnapshot[];
+  pools: Record<string, AdaptiveRouteWeight[]>;
+}
+
 export interface RoutingGroup {
   id: string;
   name: string;
   routing: 'smart' | 'order' | 'rotate' | 'usage' | 'pace';
   members: string[];
   rules: RoutingRule[];
+  adaptiveWeights?: AdaptiveRouteWeight[];
 }
 
 export interface UsageCallRecord {
@@ -172,6 +209,7 @@ export interface SwitchyardSettings {
 export interface SwitchyardState {
   version: string;
   gatewayUrl: string;
+  adaptive?: AdaptiveOverviewState;
   profiles: { id: string; name: string; description: string; agentModels: Record<string, string> }[];
   agents: AgentItem[];
   providers: ProviderItem[];
