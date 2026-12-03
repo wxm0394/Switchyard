@@ -34,10 +34,13 @@ func TestCostForUnknownModel(t *testing.T) {
 	}
 }
 
-func TestCostSummaryExcludesUnpricedRows(t *testing.T) {
-	// Rule (user order 2026-11-15): the cost view only counts PRICED
-	// requests. Rows with cost_usd NULL — no price, or no usage split —
-	// are excluded from every aggregate, so everything shown is priced.
+func TestCostSummaryCountsAllRows(t *testing.T) {
+	// Rule (user decision 2026-12-03, supersedes the 2026-11-15 priced-only
+	// rule): usage counts EVERY row — tokens/requests are the true totals
+	// across priced and unpriced models — while the dollar figure stays
+	// priced-only. Rows with cost_usd NULL contribute $0 and their tokens
+	// land in UnknownPriceTokens; their model appears in ByModel flagged
+	// PriceUnknown with a nil CostUSD.
 	// In-memory SQLite with >= 2 models, >= 3 CST days, and NULL cost_usd rows
 	db, err := sql.Open("sqlite", ":memory:")
 	if err != nil {
@@ -97,31 +100,45 @@ func TestCostSummaryExcludesUnpricedRows(t *testing.T) {
 	if math.Abs(summary.TotalCostUSD-6.84) > 0.001 {
 		t.Fatalf("expected TotalCostUSD=6.84, got %.2f", summary.TotalCostUSD)
 	}
-	if summary.UnknownPriceTokens != 0 {
-		t.Fatalf("expected UnknownPriceTokens=0 (NULL rows excluded), got %d", summary.UnknownPriceTokens)
+	if summary.UnknownPriceTokens != 5000000 {
+		t.Fatalf("expected UnknownPriceTokens=5000000 (NULL-cost row), got %d", summary.UnknownPriceTokens)
 	}
-	if summary.TotalTokens != 5500000 {
-		t.Fatalf("expected TotalTokens=5500000 (priced rows only), got %d", summary.TotalTokens)
+	if summary.TotalTokens != 10500000 {
+		t.Fatalf("expected TotalTokens=10500000 (all rows), got %d", summary.TotalTokens)
 	}
-	if summary.TotalRequests != 3 {
-		t.Fatalf("expected TotalRequests=3 (priced rows only), got %d", summary.TotalRequests)
+	if summary.TotalRequests != 4 {
+		t.Fatalf("expected TotalRequests=4 (all rows), got %d", summary.TotalRequests)
 	}
-	if len(summary.ByModel) != 2 {
-		t.Fatalf("expected 2 priced models, got %d: %+v", len(summary.ByModel), summary.ByModel)
+	if len(summary.ByModel) != 3 {
+		t.Fatalf("expected 3 models (unpriced included), got %d: %+v", len(summary.ByModel), summary.ByModel)
 	}
-	for _, m := range summary.ByModel {
+	var unpriced *CostModelBreakdown
+	for i := range summary.ByModel {
+		m := &summary.ByModel[i]
 		if m.ModelID == "custom/unpriced-model" {
-			t.Fatalf("unpriced model must not appear in ByModel: %+v", summary.ByModel)
+			unpriced = m
+		} else if m.PriceUnknown || m.CostUSD == nil {
+			t.Fatalf("priced model must have a dollar figure: %+v", m)
 		}
-		if m.PriceUnknown || m.CostUSD == nil {
-			t.Fatalf("every ByModel row must be priced: %+v", m)
-		}
+	}
+	if unpriced == nil {
+		t.Fatalf("unpriced model must appear in ByModel: %+v", summary.ByModel)
+	}
+	if !unpriced.PriceUnknown || unpriced.CostUSD != nil {
+		t.Fatalf("unpriced model must be flagged PriceUnknown with nil CostUSD: %+v", unpriced)
+	}
+	if unpriced.Tokens != 5000000 || unpriced.Requests != 1 {
+		t.Fatalf("unpriced model tokens/requests wrong: %+v", unpriced)
 	}
 	if len(summary.ByDay) != 3 {
 		t.Fatalf("expected 3 CST days, got %d: %+v", len(summary.ByDay), summary.ByDay)
 	}
 	if summary.ByDay[0].Date != "2026-11-11" || summary.ByDay[1].Date != "2026-11-12" || summary.ByDay[2].Date != "2026-11-13" {
 		t.Fatalf("unexpected CST day dates: %+v", summary.ByDay)
+	}
+	// 2026-11-13 holds the priced GLM-5.2 row (1M) plus the unpriced row (5M).
+	if summary.ByDay[2].Tokens != 6000000 || summary.ByDay[2].Requests != 2 {
+		t.Fatalf("2026-11-13 must count both rows: %+v", summary.ByDay[2])
 	}
 }
 
