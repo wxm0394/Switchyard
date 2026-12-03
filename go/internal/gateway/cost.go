@@ -75,13 +75,14 @@ func cstCutoffUTC(nowUTC time.Time, rangeParam string) (string, time.Time) {
 
 // QueryCostSummary queries audit_history (or fallback audit_logs) and aggregates market-reference costs.
 //
-// Rule (user order 2026-11-15): the cost view only ever counts PRICED
-// requests. Rows with cost_usd NULL — no price for the model, or no
-// usage split to price from — are excluded from every aggregate
-// (totals, by-model, by-day, by-client), so everything the view shows
-// is priced and UnknownPriceTokens is always 0. The rows themselves are
-// NOT deleted from audit_history: the usage ledger (token accounting,
-// day tallies) keeps them; only the cost view stops counting them.
+// Rule (user decision 2026-12-03, supersedes the 2026-11-15 priced-only
+// rule): usage counts EVERY row — TotalTokens / TotalRequests are the true
+// totals across priced and unpriced models — while the dollar figure stays
+// priced-only (rows with cost_usd NULL have no price, so they contribute
+// $0). UnknownPriceTokens is the token total of the NULL-cost rows, so the
+// panel can show how much usage has no price. The rows themselves are NOT
+// deleted from audit_history: the usage ledger keeps them; only the $ view
+// stops counting them.
 func QueryCostSummary(db *sql.DB, tableName string, rangeParam string, nowUTC time.Time) (CostSummaryResponse, error) {
 	normalizedRange, cutoffUTC := cstCutoffUTC(nowUTC, rangeParam)
 	cutoffISO := cutoffUTC.Format(time.RFC3339)
@@ -94,7 +95,8 @@ func QueryCostSummary(db *sql.DB, tableName string, rangeParam string, nowUTC ti
 		Note:     "参考价，按市价估算，非实际扣费",
 	}
 
-	// 1. Totals & unknown_price_tokens (always 0 now: NULL rows are filtered out below)
+	// 1. Totals & unknown_price_tokens. Tokens/requests count ALL rows
+	// (priced + unpriced); the dollar sum is priced-only by the CASE.
 	totalsQuery := `
 		SELECT
 			COALESCE(SUM(CASE WHEN cost_usd IS NOT NULL THEN cost_usd ELSE 0 END), 0),
@@ -102,7 +104,7 @@ func QueryCostSummary(db *sql.DB, tableName string, rangeParam string, nowUTC ti
 			COUNT(*),
 			COALESCE(SUM(CASE WHEN cost_usd IS NULL THEN COALESCE(billed_tokens, 0) ELSE 0 END), 0)
 		FROM ` + tableName + `
-		WHERE timestamp >= ? AND cost_usd IS NOT NULL
+		WHERE timestamp >= ?
 	`
 	var rawTotalCost float64
 	if err := db.QueryRow(totalsQuery, cutoffISO).Scan(
@@ -115,16 +117,18 @@ func QueryCostSummary(db *sql.DB, tableName string, rangeParam string, nowUTC ti
 	}
 	resp.TotalCostUSD = roundUSD2(rawTotalCost)
 
-	// 2. Group by model_id (sorted by cost_usd DESC). Only models with at
-	// least one priced row appear: unpriceable models never reach the view.
+	// 2. Group by model_id (sorted by cost_usd DESC). All models appear,
+	// priced or not; a model with no priced row gets PriceUnknown=true and
+	// a nil CostUSD (the panel shows its tokens with no dollar figure).
 	modelQuery := `
 		SELECT
 			COALESCE(NULLIF(selected_model_id, ''), COALESCE(requested_model, 'unknown')) AS model_id,
 			SUM(CASE WHEN cost_usd IS NOT NULL THEN cost_usd ELSE 0 END) AS sum_cost,
 			COALESCE(SUM(COALESCE(billed_tokens, 0)), 0) AS sum_tokens,
-			COUNT(*) AS req_count
+			COUNT(*) AS req_count,
+			SUM(CASE WHEN cost_usd IS NOT NULL THEN 1 ELSE 0 END) AS priced_count
 		FROM ` + tableName + `
-		WHERE timestamp >= ? AND cost_usd IS NOT NULL
+		WHERE timestamp >= ?
 		GROUP BY model_id
 	`
 	mRows, err := db.Query(modelQuery, cutoffISO)
@@ -136,8 +140,8 @@ func QueryCostSummary(db *sql.DB, tableName string, rangeParam string, nowUTC ti
 	for mRows.Next() {
 		var modelID string
 		var sumCost float64
-		var tokens, reqs int64
-		if err := mRows.Scan(&modelID, &sumCost, &tokens, &reqs); err != nil {
+		var tokens, reqs, pricedCount int64
+		if err := mRows.Scan(&modelID, &sumCost, &tokens, &reqs, &pricedCount); err != nil {
 			return resp, err
 		}
 		pInfo, _ := LookupModelPrice(modelID)
@@ -147,11 +151,13 @@ func QueryCostSummary(db *sql.DB, tableName string, rangeParam string, nowUTC ti
 			Requests:  reqs,
 			Estimated: pInfo.Estimated,
 		}
-		// Every group here has at least one priced row (see the WHERE
-		// clause above), so CostUSD is always set; PriceUnknown can no
-		// longer occur and is kept only for response-shape compatibility.
-		rounded := roundUSD2(sumCost)
-		item.CostUSD = &rounded
+		if pricedCount == 0 {
+			// No priced row for this model: no dollar figure, flag it.
+			item.PriceUnknown = true
+		} else {
+			rounded := roundUSD2(sumCost)
+			item.CostUSD = &rounded
+		}
 		resp.ByModel = append(resp.ByModel, item)
 	}
 
@@ -170,7 +176,8 @@ func QueryCostSummary(db *sql.DB, tableName string, rangeParam string, nowUTC ti
 		return resp.ByModel[i].Tokens > resp.ByModel[j].Tokens
 	})
 
-	// 3. Group by CST day (datetime(timestamp, '+8 hours'))
+	// 3. Group by CST day (datetime(timestamp, '+8 hours')). Tokens and
+	// requests count all rows; the dollar sum stays priced-only.
 	dayQuery := `
 		SELECT
 			strftime('%Y-%m-%d', datetime(timestamp, '+8 hours')) AS cst_date,
@@ -178,7 +185,7 @@ func QueryCostSummary(db *sql.DB, tableName string, rangeParam string, nowUTC ti
 			COALESCE(SUM(COALESCE(billed_tokens, 0)), 0) AS sum_tokens,
 			COUNT(*) AS req_count
 		FROM ` + tableName + `
-		WHERE timestamp >= ? AND cost_usd IS NOT NULL
+		WHERE timestamp >= ?
 		GROUP BY cst_date
 		ORDER BY cst_date ASC
 	`
@@ -198,7 +205,8 @@ func QueryCostSummary(db *sql.DB, tableName string, rangeParam string, nowUTC ti
 		resp.ByDay = append(resp.ByDay, d)
 	}
 
-	// 4. Group by client_token_name
+	// 4. Group by client_token_name. Tokens and requests count all rows;
+	// the dollar sum stays priced-only.
 	clientQuery := `
 		SELECT
 			COALESCE(NULLIF(client_token_name, ''), '默认客户端令牌') AS client_name,
@@ -206,7 +214,7 @@ func QueryCostSummary(db *sql.DB, tableName string, rangeParam string, nowUTC ti
 			COALESCE(SUM(COALESCE(billed_tokens, 0)), 0) AS sum_tokens,
 			COUNT(*) AS req_count
 		FROM ` + tableName + `
-		WHERE timestamp >= ? AND cost_usd IS NOT NULL
+		WHERE timestamp >= ?
 		GROUP BY client_name
 		ORDER BY sum_cost DESC, sum_tokens DESC
 	`
@@ -247,6 +255,7 @@ func summarizeStoreAuditCost(logs []store.AuditRow, rangeParam string, nowUTC ti
 		cost   float64
 		tokens int64
 		reqs   int64
+		priced int64
 	}
 	byModel := map[string]*agg{}
 	byDay := map[string]*agg{}
@@ -255,14 +264,22 @@ func summarizeStoreAuditCost(logs []store.AuditRow, rangeParam string, nowUTC ti
 
 	var totalCost float64
 	for _, l := range logs {
-		if l.CostUSD == nil || l.Timestamp < cutoffISO {
+		if l.Timestamp < cutoffISO {
 			continue
 		}
-		c := *l.CostUSD
+		// Tokens/requests count every row; the dollar figure is priced-only.
 		tok := int64(l.BilledTokens)
-		totalCost += c
 		resp.TotalTokens += tok
 		resp.TotalRequests++
+		var c float64
+		priced := false
+		if l.CostUSD != nil {
+			c = *l.CostUSD
+			totalCost += c
+			priced = true
+		} else {
+			resp.UnknownPriceTokens += tok
+		}
 
 		mID := l.SelectedModelID
 		if mID == "" {
@@ -277,6 +294,9 @@ func summarizeStoreAuditCost(logs []store.AuditRow, rangeParam string, nowUTC ti
 		byModel[mID].cost += c
 		byModel[mID].tokens += tok
 		byModel[mID].reqs++
+		if priced {
+			byModel[mID].priced++
+		}
 
 		dayStr := l.Timestamp
 		if len(dayStr) >= 10 {
@@ -291,6 +311,9 @@ func summarizeStoreAuditCost(logs []store.AuditRow, rangeParam string, nowUTC ti
 		byDay[dayStr].cost += c
 		byDay[dayStr].tokens += tok
 		byDay[dayStr].reqs++
+		if priced {
+			byDay[dayStr].priced++
+		}
 
 		clName := l.ClientTokenName
 		if clName == "" {
@@ -302,22 +325,41 @@ func summarizeStoreAuditCost(logs []store.AuditRow, rangeParam string, nowUTC ti
 		byClient[clName].cost += c
 		byClient[clName].tokens += tok
 		byClient[clName].reqs++
+		if priced {
+			byClient[clName].priced++
+		}
 	}
 
 	resp.TotalCostUSD = roundUSD2(totalCost)
 	for mID, a := range byModel {
 		pInfo, _ := LookupModelPrice(mID)
-		rc := roundUSD2(a.cost)
-		resp.ByModel = append(resp.ByModel, CostModelBreakdown{
+		item := CostModelBreakdown{
 			ModelID:   mID,
-			CostUSD:   &rc,
 			Tokens:    a.tokens,
 			Requests:  a.reqs,
 			Estimated: pInfo.Estimated,
-		})
+		}
+		if a.priced == 0 {
+			item.PriceUnknown = true
+		} else {
+			rc := roundUSD2(a.cost)
+			item.CostUSD = &rc
+		}
+		resp.ByModel = append(resp.ByModel, item)
 	}
 	sort.Slice(resp.ByModel, func(i, j int) bool {
-		return *resp.ByModel[i].CostUSD > *resp.ByModel[j].CostUSD
+		ci := 0.0
+		if resp.ByModel[i].CostUSD != nil {
+			ci = *resp.ByModel[i].CostUSD
+		}
+		cj := 0.0
+		if resp.ByModel[j].CostUSD != nil {
+			cj = *resp.ByModel[j].CostUSD
+		}
+		if ci != cj {
+			return ci > cj
+		}
+		return resp.ByModel[i].Tokens > resp.ByModel[j].Tokens
 	})
 	for d, a := range byDay {
 		resp.ByDay = append(resp.ByDay, CostDayBreakdown{
