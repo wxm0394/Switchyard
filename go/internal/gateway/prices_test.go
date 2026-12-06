@@ -118,6 +118,38 @@ func TestLookupModelPriceGPT6Luna(t *testing.T) {
 	}
 }
 
+func TestLookupModelPriceXing(t *testing.T) {
+	// Tianyi Xing4.1-Preview: no LiteLLM listing, priced at the
+	// Alibaba Cloud Model Studio Beijing market rate (CNY 1.50/M in /
+	// CNY 6.00/M out, 1 USD = 6.6655 CNY on 2026-12-06) => $0.225/M
+	// in / $0.90/M out. Estimated=true (non-LiteLLM source). The
+	// user's 10B-token pack is free, so FreeRoute=true, but the price
+	// is the market rate, never $0: the cost panel prices every token
+	// at market, free or not.
+	p, ok := LookupModelPrice("Xing4.1-Preview")
+	if !ok {
+		t.Fatalf("expected ok=true for Xing4.1-Preview")
+	}
+	if p.InputCostPerToken != 0.000000225 || p.OutputCostPerToken != 0.0000009 {
+		t.Fatalf("expected Xing prices (2.25e-07/9e-07), got %v/%v",
+			p.InputCostPerToken, p.OutputCostPerToken)
+	}
+	if !p.Estimated {
+		t.Fatalf("expected Estimated=true for a non-LiteLLM price source")
+	}
+	if !p.FreeRoute {
+		t.Fatalf("expected FreeRoute=true for the free 10B-token pack")
+	}
+	// 1M in + 500K out: 0.225 + 0.45 = $0.675
+	cost, ok := CostFor("Xing4.1-Preview", 1_000_000, 500_000)
+	if !ok {
+		t.Fatalf("expected ok=true for Xing4.1-Preview cost")
+	}
+	if math.Abs(cost-0.675) > 0.001 {
+		t.Fatalf("expected cost ~0.675, got %.6f", cost)
+	}
+}
+
 func TestLookupModelPriceNumes(t *testing.T) {
 	// Numes $0 models (2026-11-16): 5 priced exactly from the live LiteLLM
 	// file, 4 third-party fine-tunes priced at their base model's rate as
