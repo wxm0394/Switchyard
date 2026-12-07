@@ -150,6 +150,39 @@ func TestLookupModelPriceXing(t *testing.T) {
 	}
 }
 
+func TestLookupModelPriceFlint(t *testing.T) {
+	// Recursive Flint 1.1: no LiteLLM listing for the :free variant,
+	// priced at the PayPerQ market rate for the paid model
+	// (recursive/flint-v1.1 API: $0.3165/M in / $1.055/M out,
+	// checked 2026-12-07) => $0.3165/M in / $1.055/M out.
+	// Estimated=true (non-LiteLLM source). The :free route costs $0
+	// in practice, so FreeRoute=true, but the price is the market
+	// rate, never $0: the cost panel prices every token at market,
+	// free or not.
+	p, ok := LookupModelPrice("recursive/flint-v1.1:free")
+	if !ok {
+		t.Fatalf("expected ok=true for recursive/flint-v1.1:free")
+	}
+	if p.InputCostPerToken != 0.0000003165 || p.OutputCostPerToken != 0.000001055 {
+		t.Fatalf("expected Flint prices (3.165e-07/1.055e-06), got %v/%v",
+			p.InputCostPerToken, p.OutputCostPerToken)
+	}
+	if !p.Estimated {
+		t.Fatalf("expected Estimated=true for a non-LiteLLM price source")
+	}
+	if !p.FreeRoute {
+		t.Fatalf("expected FreeRoute=true for the free Kilo route")
+	}
+	// 1M in + 500K out: 0.3165 + 0.5275 = $0.844
+	cost, ok := CostFor("recursive/flint-v1.1:free", 1_000_000, 500_000)
+	if !ok {
+		t.Fatalf("expected ok=true for recursive/flint-v1.1:free cost")
+	}
+	if math.Abs(cost-0.844) > 0.001 {
+		t.Fatalf("expected cost ~0.844, got %.6f", cost)
+	}
+}
+
 func TestLookupModelPriceNumes(t *testing.T) {
 	// Numes $0 models (2026-11-16): 5 priced exactly from the live LiteLLM
 	// file, 4 third-party fine-tunes priced at their base model's rate as
