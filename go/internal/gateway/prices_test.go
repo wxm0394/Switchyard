@@ -183,6 +183,37 @@ func TestLookupModelPriceFlint(t *testing.T) {
 	}
 }
 
+func TestLookupModelPriceQwen4Max(t *testing.T) {
+	// Alibaba Qwen4-Max: no LiteLLM listing yet, priced at the
+	// Alibaba Cloud Model Studio official rate ($1.50/M in /
+	// $4.50/M out, checked 2026-12-07) => $1.50/M in / $4.50/M
+	// out. Estimated=true (non-LiteLLM source). This is a paid
+	// route (user's $105 you.com credit, 60 days), so
+	// FreeRoute=false: the panel cost is the actual spend.
+	p, ok := LookupModelPrice("qwen4-max")
+	if !ok {
+		t.Fatalf("expected ok=true for qwen4-max")
+	}
+	if p.InputCostPerToken != 0.0000015 || p.OutputCostPerToken != 0.0000045 {
+		t.Fatalf("expected Qwen4-Max prices (1.5e-06/4.5e-06), got %v/%v",
+			p.InputCostPerToken, p.OutputCostPerToken)
+	}
+	if !p.Estimated {
+		t.Fatalf("expected Estimated=true for a non-LiteLLM price source")
+	}
+	if p.FreeRoute {
+		t.Fatalf("expected FreeRoute=false for the paid you.com route")
+	}
+	// 1M in + 500K out: 1.50 + 2.25 = $3.75
+	cost, ok := CostFor("qwen4-max", 1_000_000, 500_000)
+	if !ok {
+		t.Fatalf("expected ok=true for qwen4-max cost")
+	}
+	if math.Abs(cost-3.75) > 0.001 {
+		t.Fatalf("expected cost ~3.75, got %.6f", cost)
+	}
+}
+
 func TestLookupModelPriceNumes(t *testing.T) {
 	// Numes $0 models (2026-11-16): 5 priced exactly from the live LiteLLM
 	// file, 4 third-party fine-tunes priced at their base model's rate as

@@ -238,5 +238,13 @@
     "output_cost_per_token": 0.000001055,
     "estimated": true,
     "free_route": true
+  },
+  "qwen4-max": {
+    "litellm_key": "qwen/qwen4-max",
+    "litellm_provider": "qwen",
+    "input_cost_per_token": 0.0000015,
+    "output_cost_per_token": 0.0000045,
+    "estimated": true,
+    "free_route": false
   }
 }
