@@ -230,5 +230,13 @@
     "output_cost_per_token": 0.0000009,
     "estimated": true,
     "free_route": true
+  },
+  "recursive/flint-v1.1:free": {
+    "litellm_key": "recursive/flint-v1.1",
+    "litellm_provider": "recursive",
+    "input_cost_per_token": 0.0000003165,
+    "output_cost_per_token": 0.000001055,
+    "estimated": true,
+    "free_route": true
   }
 }
