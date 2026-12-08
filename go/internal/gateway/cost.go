@@ -65,6 +65,11 @@ func cstCutoffUTC(nowUTC time.Time, rangeParam string) (string, time.Time) {
 	case "7d":
 		normalized = "7d"
 		days = 7
+	case "all":
+		// No cutoff: include every row in the ledger, from the first
+		// retained record onward. The zero time formats to
+		// 0001-01-01T00:00:00Z, which predates every audit row.
+		return "all", time.Time{}
 	}
 	cstZone := time.FixedZone("CST", 8*3600)
 	nowCST := nowUTC.In(cstZone)

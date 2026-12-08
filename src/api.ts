@@ -188,7 +188,7 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
       lastError?: string | null;
       note?: string;
     }>('/api/gateway/kaggle/refresh-status').catch(() => null),
-    gatewayFetch<CostSummaryState>('/api/gateway/cost/summary?range=30d').catch(() => null),
+    gatewayFetch<CostSummaryState>('/api/gateway/cost/summary?range=all').catch(() => null),
     gatewayFetch<GatewayDiagnosticsState>('/api/gateway/diagnostics').catch(() => null),
   ]);
 
