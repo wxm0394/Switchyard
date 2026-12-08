@@ -81,6 +81,70 @@ func TestHandleCostSummaryOK(t *testing.T) {
 	}
 }
 
+func TestHandleCostSummaryAllRange(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "history.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatalf("open temp db: %v", err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE audit_history (request_id TEXT, timestamp TEXT, selected_model_id TEXT, requested_model TEXT, client_token_name TEXT, billed_tokens INTEGER, cost_usd REAL)`); err != nil {
+		t.Fatalf("create audit_history: %v", err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	// One row from 2020 (outside every windowed range) and one recent row.
+	if _, err := db.Exec(`INSERT INTO audit_history (request_id, timestamp, selected_model_id, requested_model, client_token_name, billed_tokens, cost_usd) VALUES
+		('old', '2020-01-01T00:00:00Z', 'z-ai/glm-5.3-flash-free', 'z-ai/glm-5.3-flash-free', 'test-client', 1000000, 0.20),
+		('new', ?, 'z-ai/glm-5.3-flash-free', 'z-ai/glm-5.3-flash-free', 'test-client', 500000, 0.10)`, now); err != nil {
+		t.Fatalf("insert rows: %v", err)
+	}
+	old := costHistoryDBPath
+	costHistoryDBPath = path
+	defer func() { costHistoryDBPath = old }()
+
+	// range=all must count the 2020 row too.
+	req := httptest.NewRequest(http.MethodGet, "/api/gateway/cost/summary?range=all", nil)
+	w := httptest.NewRecorder()
+	(&Gateway{}).handleCostSummary(w, req)
+	if w.Code != 200 {
+		t.Fatalf("all: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp CostSummaryResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("all: decode response: %v", err)
+	}
+	if resp.Range != "all" {
+		t.Fatalf("all: range got %q", resp.Range)
+	}
+	if resp.TotalRequests != 2 {
+		t.Fatalf("all: total requests got %d, want 2 (old + new row)", resp.TotalRequests)
+	}
+	if resp.TotalTokens != 1500000 {
+		t.Fatalf("all: total tokens got %d, want 1500000", resp.TotalTokens)
+	}
+	if resp.TotalCostUSD != 0.30 {
+		t.Fatalf("all: total cost got %v, want 0.30", resp.TotalCostUSD)
+	}
+
+	// range=7d must exclude the 2020 row.
+	req = httptest.NewRequest(http.MethodGet, "/api/gateway/cost/summary?range=7d", nil)
+	w = httptest.NewRecorder()
+	(&Gateway{}).handleCostSummary(w, req)
+	if w.Code != 200 {
+		t.Fatalf("7d: expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("7d: decode response: %v", err)
+	}
+	if resp.TotalRequests != 1 {
+		t.Fatalf("7d: total requests got %d, want 1 (new row only)", resp.TotalRequests)
+	}
+	if resp.TotalTokens != 500000 {
+		t.Fatalf("7d: total tokens got %d, want 500000", resp.TotalTokens)
+	}
+}
+
 func TestHandleCostSummaryMissingColumn503(t *testing.T) {
 	path := makeCostTestDB(t, false)
 	old := costHistoryDBPath

@@ -15,7 +15,8 @@ import (
 // override it with a temp file.
 var costHistoryDBPath = DefaultHistoryDBPath
 
-// handleCostSummary serves GET /api/gateway/cost/summary?range=today|7d|30d.
+// handleCostSummary serves GET /api/gateway/cost/summary?range=today|7d|30d|all.
+// "all" returns every retained row (all-time totals, no cutoff).
 // It reads the history DB read-only and returns market-reference costs
 // (never actual spend). If the history DB is missing or lacks the cost_usd
 // column, it returns 503 with a plain reason instead of a 500 stack.

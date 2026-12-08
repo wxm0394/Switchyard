@@ -151,8 +151,30 @@ export default function App() {
     }
   };
 
+  // Self-scheduling usage poll (restored 2026-12-08; the PR #33-#36 rewrite
+  // dropped the old poll and the panel froze after first load): reload
+  // every 1000 ms, scheduling the next tick only after the previous
+  // request settles. Pauses while the tab is hidden or while the user is
+  // typing in an input/textarea, and only runs once an admin password is
+  // stored.
   useEffect(() => {
-    void loadState();
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const tick = async () => {
+      if (cancelled) return;
+      const active = document.activeElement;
+      const typing = !!active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA');
+      if (!document.hidden && !typing && getStoredAdminPassword()) {
+        await loadState();
+      }
+      if (cancelled) return;
+      timer = setTimeout(tick, 1000);
+    };
+    void tick();
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
   }, []);
 
   useEffect(() => {
@@ -1632,14 +1654,14 @@ export default function App() {
               {/* KPI Summary Row */}
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
                 <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4">
-                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">30d Priced Requests</div>
+                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">All-Time Requests</div>
                   <div className="text-xl font-semibold text-zinc-100 mt-1 font-mono">
                     {(state.costSummary?.total_requests ?? state.usage.length).toLocaleString()}
                   </div>
                   <div className="text-[11px] text-emerald-400 mt-0.5">Live audit &amp; history ledger</div>
                 </div>
                 <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4">
-                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">Market-Ref Saved (30d)</div>
+                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">Market-Ref Saved (All-Time)</div>
                   <div className="text-xl font-semibold text-emerald-400 mt-1 font-mono">
                     ${(state.costSummary?.total_cost_usd ?? 0).toFixed(2)}
                   </div>
@@ -1648,7 +1670,7 @@ export default function App() {
                   </div>
                 </div>
                 <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4">
-                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">30d Billed Tokens</div>
+                  <div className="text-[11px] uppercase tracking-wider text-zinc-500">All-Time Billed Tokens</div>
                   <div className="text-xl font-semibold text-sky-400 mt-1 font-mono">
                     {(state.costSummary?.total_tokens ?? state.usage.reduce((acc, u) => acc + (u.billedTokens || 0), 0)).toLocaleString()}
                   </div>
