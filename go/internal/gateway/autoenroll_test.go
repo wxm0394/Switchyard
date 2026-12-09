@@ -97,3 +97,59 @@ func TestAutoEnrollSkipsDedicatedAliases(t *testing.T) {
 		t.Fatalf("startup scan must not append to lnr, got %v", got)
 	}
 }
+
+func TestAutoEnrollSkipsLowendMember(t *testing.T) {
+	g := setupAutoEnroll(t)
+	// The lowend branch (real production ID) holds two of the removed
+	// models; a pin served from it must never bring them back to the
+	// main pools (2026-12-10: command-a-03-2025 was re-added this way).
+	_ = g.Store.UpsertAlias(store.Alias{ID: "alias-req_0b143f854b1dc097", Alias: "lowend", TargetModels: []string{"command-a-03-2025", "gpt-oss:20b"}})
+	_ = g.Store.UpsertRoute(scheduler.Route{ID: "r-low", ModelID: "command-a-03-2025", ProviderKeyID: "k1", Enabled: true, RouteState: "healthy"})
+	route := scheduler.Route{ID: "r-low", ModelID: "command-a-03-2025", SupportsVision: false}
+	if enrolled := g.AutoEnrollRoute(route); len(enrolled) != 0 {
+		t.Fatalf("lowend member must not enrol on success, got %v", enrolled)
+	}
+	if got := aliasTargets(g, "coder"); len(got) != 1 || got[0] != "model-a" {
+		t.Fatalf("coder must be unchanged after lowend pin, got %v", got)
+	}
+	// Startup scan: a verified lowend route must not enrol either.
+	_ = g.Store.RecordSuccess("r-low", "k1", 100, 0, 50)
+	if enrolled := g.AutoEnrollVerifiedRoutes(); len(enrolled) != 0 {
+		t.Fatalf("startup scan must not enrol a lowend member, got %v", enrolled)
+	}
+	// A normal model still enrols while the lowend branch exists.
+	normal := scheduler.Route{ID: "r1", ModelID: "model-new", SupportsVision: false}
+	if enrolled := g.AutoEnrollRoute(normal); len(enrolled) != 2 {
+		t.Fatalf("normal model must still enrol into coder+fast, got %v", enrolled)
+	}
+}
+
+func TestAutoEnrollSkipsCloudComputeMemberByID(t *testing.T) {
+	g := setupAutoEnroll(t)
+	// The cloud-compute branch is matched by alias ID, not name: this
+	// alias still carries the pre-rename name "kaggle-gpu" and must
+	// already be excluded, so the kaggle-gpu -> 云算力 rename cannot
+	// break the exclusion.
+	_ = g.Store.UpsertAlias(store.Alias{ID: "alias-req_5c62e6eac378889d", Alias: "kaggle-gpu", TargetModels: []string{"qwen2.5-coder-14b"}})
+	_ = g.Store.UpsertRoute(scheduler.Route{ID: "r-gpu", ModelID: "qwen2.5-coder-14b", ProviderKeyID: "k1", Enabled: true, RouteState: "healthy"})
+	route := scheduler.Route{ID: "r-gpu", ModelID: "qwen2.5-coder-14b", SupportsVision: false}
+	if enrolled := g.AutoEnrollRoute(route); len(enrolled) != 0 {
+		t.Fatalf("cloud-compute member must not enrol on success (matched by ID), got %v", enrolled)
+	}
+	if got := aliasTargets(g, "coder"); len(got) != 1 {
+		t.Fatalf("coder must be unchanged after cloud-compute pin, got %v", got)
+	}
+}
+
+func TestAutoEnrollSkipsCloudComputeMemberByNameFallback(t *testing.T) {
+	g := setupAutoEnroll(t)
+	// If the cloud-compute branch is ever deleted and recreated it
+	// mints a new ID; the name fallback must still keep its members
+	// out of the pools.
+	_ = g.Store.UpsertAlias(store.Alias{ID: "alias-recreated", Alias: "云算力", TargetModels: []string{"qwen2.5-coder-14b"}})
+	_ = g.Store.UpsertRoute(scheduler.Route{ID: "r-gpu", ModelID: "qwen2.5-coder-14b", ProviderKeyID: "k1", Enabled: true, RouteState: "healthy"})
+	route := scheduler.Route{ID: "r-gpu", ModelID: "qwen2.5-coder-14b", SupportsVision: false}
+	if enrolled := g.AutoEnrollRoute(route); len(enrolled) != 0 {
+		t.Fatalf("renamed cloud-compute member must not enrol on success (name fallback), got %v", enrolled)
+	}
+}
