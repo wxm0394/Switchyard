@@ -124,6 +124,34 @@ func TestAutoEnrollSkipsLowendMember(t *testing.T) {
 	}
 }
 
+func TestAutoEnrollSkipsMidendMember(t *testing.T) {
+	g := setupAutoEnroll(t)
+	// The midend branch (real production ID) holds the 11 models that
+	// were capability ranks 11-21 of the former 21-model main pool; a
+	// pin served from it must never bring them back to the main pools
+	// (2026-12-10: Xing4.1-Preview was re-added this way, before the
+	// midend exclusion existed).
+	_ = g.Store.UpsertAlias(store.Alias{ID: "alias-req_9a6930a774f1ca47", Alias: "midend", TargetModels: []string{"Xing4.1-Preview", "gpt-6-luna"}})
+	_ = g.Store.UpsertRoute(scheduler.Route{ID: "r-mid", ModelID: "Xing4.1-Preview", ProviderKeyID: "k1", Enabled: true, RouteState: "healthy"})
+	route := scheduler.Route{ID: "r-mid", ModelID: "Xing4.1-Preview", SupportsVision: false}
+	if enrolled := g.AutoEnrollRoute(route); len(enrolled) != 0 {
+		t.Fatalf("midend member must not enrol on success, got %v", enrolled)
+	}
+	if got := aliasTargets(g, "coder"); len(got) != 1 || got[0] != "model-a" {
+		t.Fatalf("coder must be unchanged after midend pin, got %v", got)
+	}
+	// Startup scan: a verified midend route must not enrol either.
+	_ = g.Store.RecordSuccess("r-mid", "k1", 100, 0, 50)
+	if enrolled := g.AutoEnrollVerifiedRoutes(); len(enrolled) != 0 {
+		t.Fatalf("startup scan must not enrol a midend member, got %v", enrolled)
+	}
+	// A normal model still enrols while the midend branch exists.
+	normal := scheduler.Route{ID: "r1", ModelID: "model-new", SupportsVision: false}
+	if enrolled := g.AutoEnrollRoute(normal); len(enrolled) != 2 {
+		t.Fatalf("normal model must still enrol into coder+fast, got %v", enrolled)
+	}
+}
+
 func TestAutoEnrollSkipsCloudComputeMemberByID(t *testing.T) {
 	g := setupAutoEnroll(t)
 	// The cloud-compute branch is matched by alias ID, not name: this
