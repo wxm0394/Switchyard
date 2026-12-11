@@ -25,7 +25,7 @@ import {
   Terminal,
   Zap,
 } from 'lucide-react';
-import type { SwitchyardState, ViewId } from './types';
+import type { AliasMode, RoutingGroup, SwitchyardState, ViewId } from './types';
 import {
   AdminAuthError,
   cleanupOrphanedResources,
@@ -36,10 +36,13 @@ import {
   createGatewayRoute,
   fetchSwitchyardState,
   getStoredAdminPassword,
+  patchGatewayAlias,
   patchGatewayConfig,
+  patchGatewayKey,
   patchGatewayRoute,
   previewMaskingLocal,
   refreshKaggleNow,
+  resetGatewayKey,
   resetGatewayRoute,
   runCatalogWatchNow,
   verifyRouteTools,
@@ -95,11 +98,27 @@ export default function App() {
   const [newProvKey, setNewProvKey] = useState('');
   const [newProvModels, setNewProvModels] = useState('google/gemini-3-flash-preview, qwen3.6-27b');
 
-  // Add Group state
+  // Add / Edit Alias state
   const [showAddGroup, setShowAddGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState('');
-  const [newGroupRouting, setNewGroupRouting] = useState<'rotate' | 'order'>('rotate');
+  const [newGroupMode, setNewGroupMode] = useState<AliasMode>('single');
   const [newGroupMembers, setNewGroupMembers] = useState('google/gemini-3-flash-preview, qwen3.6-27b');
+  const [newGroupAggregators, setNewGroupAggregators] = useState('');
+  const [newGroupMaxProposers, setNewGroupMaxProposers] = useState('4');
+  const [newGroupHedgeDelayMs, setNewGroupHedgeDelayMs] = useState('0');
+
+  const [editingAliasId, setEditingAliasId] = useState<string | null>(null);
+  const [editAliasTargets, setEditAliasTargets] = useState('');
+  const [editAliasMode, setEditAliasMode] = useState<AliasMode>('single');
+  const [editAliasAggregators, setEditAliasAggregators] = useState('');
+  const [editAliasMaxProposers, setEditAliasMaxProposers] = useState('4');
+  const [editAliasHedgeDelayMs, setEditAliasHedgeDelayMs] = useState('0');
+  const [savingAlias, setSavingAlias] = useState(false);
+
+  // Per-key RPM limit inline edit state
+  const [editingKeyId, setEditingKeyId] = useState<string | null>(null);
+  const [editKeyRpm, setEditKeyRpm] = useState('0');
+  const [savingKeyRpm, setSavingKeyRpm] = useState(false);
 
   // Gateway playground state
   const [gwAgent, setGwAgent] = useState('cline');
@@ -368,16 +387,99 @@ export default function App() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
+      const aggregators = newGroupAggregators
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const maxProposers = Math.max(1, Math.min(10, parseInt(newGroupMaxProposers, 10) || 4));
+      const hedgeDelayMs = Math.max(0, Math.min(15000, parseInt(newGroupHedgeDelayMs, 10) || 0));
       await createGatewayAlias({
-        alias: newGroupName,
+        alias: newGroupName.trim(),
         targetModels: members,
-        description: `${newGroupName} (${newGroupRouting})`,
+        description: `${newGroupName.trim()} (${newGroupMode})`,
+        mode: newGroupMode,
+        aggregatorModels: newGroupMode !== 'single' ? aggregators : [],
+        swarmMaxProposers: newGroupMode !== 'single' ? maxProposers : undefined,
+        raceHedgeDelayMs: newGroupMode === 'race' ? hedgeDelayMs : undefined,
       });
       setShowAddGroup(false);
       setNewGroupName('');
+      setNewGroupMode('single');
+      setNewGroupAggregators('');
+      setNewGroupMaxProposers('4');
+      setNewGroupHedgeDelayMs('0');
       await loadState();
     } catch (err) {
       setApiError(err instanceof Error ? err.message : 'Failed to create alias');
+    }
+  };
+
+  const startEditAlias = (g: RoutingGroup) => {
+    if (!g.aliasId) return;
+    setEditingAliasId(g.aliasId);
+    setEditAliasTargets((g.members || []).join(', '));
+    setEditAliasMode(g.mode || 'single');
+    setEditAliasAggregators((g.aggregatorModels || []).join(', '));
+    setEditAliasMaxProposers(String(g.swarmMaxProposers ?? 4));
+    setEditAliasHedgeDelayMs(String(g.raceHedgeDelayMs ?? 0));
+  };
+
+  const handleSaveAlias = async (e: React.FormEvent, aliasId: string) => {
+    e.preventDefault();
+    setSavingAlias(true);
+    try {
+      const targetModels = editAliasTargets
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const aggregatorModels = editAliasAggregators
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const swarmMaxProposers = Math.max(1, Math.min(10, parseInt(editAliasMaxProposers, 10) || 4));
+      const raceHedgeDelayMs = Math.max(0, Math.min(15000, parseInt(editAliasHedgeDelayMs, 10) || 0));
+      await patchGatewayAlias(aliasId, {
+        targetModels,
+        mode: editAliasMode,
+        aggregatorModels: editAliasMode !== 'single' ? aggregatorModels : [],
+        swarmMaxProposers,
+        raceHedgeDelayMs,
+      });
+      setEditingAliasId(null);
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to update alias');
+    } finally {
+      setSavingAlias(false);
+    }
+  };
+
+  const startEditKeyRpm = (keyId: string, currentRpm?: number) => {
+    setEditingKeyId(keyId);
+    setEditKeyRpm(String(currentRpm ?? 0));
+  };
+
+  const handleSaveKeyRpm = async (e: React.FormEvent, keyId: string) => {
+    e.preventDefault();
+    setSavingKeyRpm(true);
+    try {
+      const rpm = Math.max(0, Math.min(10000, parseInt(editKeyRpm, 10) || 0));
+      await patchGatewayKey(keyId, { rpmLimit: rpm });
+      setEditingKeyId(null);
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to update key RPM limit');
+    } finally {
+      setSavingKeyRpm(false);
+    }
+  };
+
+  const handleResetKey = async (keyId: string) => {
+    try {
+      await resetGatewayKey(keyId);
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to reset provider key');
     }
   };
 
@@ -983,65 +1085,137 @@ export default function App() {
                 </form>
               )}
 
-              {/* Subscription Accounts Section */}
+              {/* Provider Keys & Per-Key Pacing Section */}
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <h2 className="text-xs font-semibold uppercase tracking-wider text-zinc-400">
-                    Daily budgets (preview example values)
+                    Provider Keys &amp; Per-Key Pacing ({state.accounts.length})
                   </h2>
                   <button
                     onClick={() => refreshQuota()}
                     className="text-xs text-sky-400 hover:text-sky-300 flex items-center gap-1.5 cursor-pointer"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${refreshingQuota ? 'animate-spin' : ''}`} />
-                    Refresh allowances
+                    Refresh keys
                   </button>
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  {state.accounts.map((acc) => (
-                    <div
-                      key={acc.id}
-                      className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4 space-y-3"
-                    >
-                      <div className="flex items-center justify-between">
-                        <div>
-                          <div className="text-xs font-semibold text-zinc-200 uppercase tracking-wide">
-                            {acc.provider}
+                  {state.accounts.map((acc) => {
+                    const pacing = acc.pacing;
+                    const isEditingRpm = editingKeyId === acc.id;
+                    return (
+                      <div
+                        key={acc.id}
+                        className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4 space-y-3"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-zinc-200 uppercase tracking-wide truncate">
+                              {acc.provider}
+                            </div>
+                            <div className="text-xs text-zinc-400 font-mono truncate">{acc.user}</div>
                           </div>
-                          <div className="text-xs text-zinc-400 font-mono">{acc.user}</div>
+                          <span className="text-[11px] px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-medium shrink-0">
+                            {acc.plan}
+                          </span>
                         </div>
-                        <span className="text-[11px] px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30 font-medium">
-                          {acc.plan}
-                        </span>
-                      </div>
 
-                      <div className="space-y-2">
-                        {acc.windows.map((w) => (
-                          <div key={w.label} className="space-y-1">
-                            <div className="flex justify-between text-xs">
-                              <span className="text-zinc-400">{w.label} window</span>
-                              <span className="font-mono text-zinc-300">
-                                {w.usedPercent}% used · resets in {w.resetsIn}
-                              </span>
+                        {/* Live Per-Key Pacing Status */}
+                        <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px] font-mono">
+                          {pacing?.paced ? (
+                            <span className="px-2 py-0.5 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30">
+                              PACED · wait {(pacing.waitMs / 1000).toFixed(1)}s{pacing.reason ? ` (${pacing.reason})` : ''}
+                            </span>
+                          ) : pacing && pacing.adaptiveGapMs > 0 ? (
+                            <span className="px-2 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">
+                              AIMD gap {(pacing.adaptiveGapMs / 1000).toFixed(1)}s
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-emerald-500/10 text-emerald-300 border border-emerald-500/25">
+                              Pacing: OK
+                            </span>
+                          )}
+                          <span className="text-zinc-400">
+                            RPM: <span className="text-zinc-200">{acc.rpmLimit && acc.rpmLimit > 0 ? acc.rpmLimit : 'auto'}</span>
+                          </span>
+                        </div>
+
+                        <div className="space-y-2">
+                          {acc.windows.map((w) => (
+                            <div key={w.label} className="space-y-1">
+                              <div className="flex justify-between text-xs">
+                                <span className="text-zinc-400">{w.label}</span>
+                                <span className="font-mono text-zinc-300">
+                                  {w.usedPercent}% · {w.resetsIn}
+                                </span>
+                              </div>
+                              <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
+                                <div
+                                  className={`h-full rounded-full transition-all ${
+                                    w.usedPercent >= 85 ? 'bg-amber-400' : 'bg-emerald-400'
+                                  }`}
+                                  style={{ width: `${w.usedPercent}%` }}
+                                />
+                              </div>
                             </div>
-                            <div className="h-1.5 rounded-full bg-zinc-800 overflow-hidden">
-                              <div
-                                className={`h-full rounded-full transition-all ${
-                                  w.usedPercent >= 85 ? 'bg-amber-400' : 'bg-emerald-400'
-                                }`}
-                                style={{ width: `${w.usedPercent}%` }}
-                              />
+                          ))}
+                        </div>
+
+                        {isEditingRpm ? (
+                          <form
+                            onSubmit={(e) => handleSaveKeyRpm(e, acc.id)}
+                            className="pt-2 border-t border-zinc-800/60 flex items-center gap-1.5"
+                          >
+                            <input
+                              type="number"
+                              min={0}
+                              max={10000}
+                              value={editKeyRpm}
+                              onChange={(e) => setEditKeyRpm(e.target.value)}
+                              placeholder="0 = unlimited"
+                              className="w-24 bg-[#0e1015] border border-zinc-700 rounded px-2 py-1 text-xs font-mono text-zinc-200"
+                            />
+                            <span className="text-[11px] text-zinc-500">RPM</span>
+                            <button
+                              type="submit"
+                              disabled={savingKeyRpm}
+                              className="ml-auto text-[11px] px-2 py-1 rounded bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold cursor-pointer"
+                            >
+                              {savingKeyRpm ? 'Saving…' : 'Save'}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setEditingKeyId(null)}
+                              className="text-[11px] px-2 py-1 rounded bg-zinc-800 text-zinc-300 cursor-pointer"
+                            >
+                              Cancel
+                            </button>
+                          </form>
+                        ) : (
+                          <div className="pt-2 border-t border-zinc-800/60 flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-zinc-400 truncate">
+                              {acc.credits ? <span className="text-zinc-300 font-mono">{acc.credits}</span> : 'Active key'}
+                            </span>
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                onClick={() => startEditKeyRpm(acc.id, acc.rpmLimit)}
+                                className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
+                              >
+                                Set RPM
+                              </button>
+                              <button
+                                onClick={() => handleResetKey(acc.id)}
+                                className="px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-300 cursor-pointer"
+                                title="Reset key cooldown and AIMD pacer"
+                              >
+                                Reset
+                              </button>
                             </div>
                           </div>
-                        ))}
+                        )}
                       </div>
-                      {acc.credits && (
-                        <div className="text-[11px] text-zinc-400 pt-1 border-t border-zinc-800/60">
-                          Credits balance: <span className="text-zinc-200 font-mono">{acc.credits}</span>
-                        </div>
-                      )}
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               </div>
 
@@ -1273,24 +1447,25 @@ export default function App() {
                       <input
                         value={newGroupName}
                         onChange={(e) => setNewGroupName(e.target.value)}
-                        placeholder="coder"
+                        placeholder="coder / swarm / race"
                         className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-zinc-200"
                         required
                       />
                     </div>
                     <div>
-                      <label className="block text-xs text-zinc-400 mb-1">Routing Policy</label>
+                      <label className="block text-xs text-zinc-400 mb-1">Execution Mode</label>
                       <select
-                        value={newGroupRouting}
-                        onChange={(e) => setNewGroupRouting(e.target.value as any)}
+                        value={newGroupMode}
+                        onChange={(e) => setNewGroupMode(e.target.value as AliasMode)}
                         className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-zinc-200"
                       >
-                        <option value="rotate">rotate (weighted rotation 4/3/2/1, preview round-robin)</option>
-                        <option value="order">order (first available, then failover)</option>
+                        <option value="single">single (weighted rotation &amp; failover)</option>
+                        <option value="swarm">swarm (parallel fan-out + aggregator synthesis)</option>
+                        <option value="race">race (hedged fan-out, first valid wins)</option>
                       </select>
                     </div>
                     <div>
-                      <label className="block text-xs text-zinc-400 mb-1">Member Models (comma-separated)</label>
+                      <label className="block text-xs text-zinc-400 mb-1">Target Models (comma-separated)</label>
                       <input
                         value={newGroupMembers}
                         onChange={(e) => setNewGroupMembers(e.target.value)}
@@ -1299,6 +1474,49 @@ export default function App() {
                       />
                     </div>
                   </div>
+                  {newGroupMode !== 'single' && (
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-1">
+                      <div>
+                        <label className="block text-xs text-zinc-400 mb-1">
+                          {newGroupMode === 'swarm'
+                            ? 'Aggregator Models (required, comma-separated)'
+                            : 'Fallback Aggregator Models (optional)'}
+                        </label>
+                        <input
+                          value={newGroupAggregators}
+                          onChange={(e) => setNewGroupAggregators(e.target.value)}
+                          placeholder="e.g. xing-sonnet, deepseek-v3"
+                          className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-200"
+                          required={newGroupMode === 'swarm'}
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-zinc-400 mb-1">Max Proposers (1–10)</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={10}
+                          value={newGroupMaxProposers}
+                          onChange={(e) => setNewGroupMaxProposers(e.target.value)}
+                          className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-200"
+                        />
+                      </div>
+                      {newGroupMode === 'race' && (
+                        <div>
+                          <label className="block text-xs text-zinc-400 mb-1">Race Hedge Delay ms (0–15000)</label>
+                          <input
+                            type="number"
+                            min={0}
+                            max={15000}
+                            step={50}
+                            value={newGroupHedgeDelayMs}
+                            onChange={(e) => setNewGroupHedgeDelayMs(e.target.value)}
+                            className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-200"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
@@ -1319,22 +1537,142 @@ export default function App() {
 
               {/* Routing Groups Cards */}
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {state.groups.map((g) => (
+                {state.groups.map((g) => {
+                  const aliasMode = g.mode || 'single';
+                  const isEditing = !!g.aliasId && editingAliasId === g.aliasId;
+                  return (
                   <div
                     key={g.id}
                     className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4 space-y-3"
                   >
-                    <div className="flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <span className="font-semibold text-sm text-zinc-100">{g.name}</span>
-                        <span className="text-xs font-mono text-sky-300 bg-sky-500/10 border border-sky-500/30 px-2 py-0.5 rounded">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-semibold text-sm text-zinc-100 truncate">{g.name}</span>
+                        <span className="text-xs font-mono text-sky-300 bg-sky-500/10 border border-sky-500/30 px-2 py-0.5 rounded shrink-0">
                           {g.id}
                         </span>
                       </div>
-                      <span className="text-xs px-2 py-0.5 rounded bg-zinc-800 text-zinc-300 font-mono">
-                        mode: {g.routing}
-                      </span>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <span
+                          className={`text-xs px-2 py-0.5 rounded font-mono border ${
+                            aliasMode === 'swarm'
+                              ? 'bg-indigo-500/15 border-indigo-500/40 text-indigo-300'
+                              : aliasMode === 'race'
+                              ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                              : 'bg-zinc-800 border-zinc-700 text-zinc-300'
+                          }`}
+                        >
+                          mode: {aliasMode}
+                        </span>
+                        {g.aliasId && (
+                          <button
+                            onClick={() => (isEditing ? setEditingAliasId(null) : startEditAlias(g))}
+                            className="text-[11px] px-2 py-0.5 rounded bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
+                          >
+                            {isEditing ? 'Close' : 'Edit'}
+                          </button>
+                        )}
+                      </div>
                     </div>
+
+                    {isEditing && g.aliasId && (
+                      <form
+                        onSubmit={(e) => handleSaveAlias(e, g.aliasId!)}
+                        className="bg-[#0e1015] border border-sky-500/40 rounded-lg p-3 space-y-2.5 text-xs"
+                      >
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          <div>
+                            <label className="block text-[11px] text-zinc-400 mb-1">Mode</label>
+                            <select
+                              value={editAliasMode}
+                              onChange={(e) => setEditAliasMode(e.target.value as AliasMode)}
+                              className="w-full bg-[#13161d] border border-zinc-700 rounded px-2 py-1 text-xs text-zinc-200"
+                            >
+                              <option value="single">single</option>
+                              <option value="swarm">swarm</option>
+                              <option value="race">race</option>
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-[11px] text-zinc-400 mb-1">Max Proposers (1–10)</label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={10}
+                              value={editAliasMaxProposers}
+                              onChange={(e) => setEditAliasMaxProposers(e.target.value)}
+                              className="w-full bg-[#13161d] border border-zinc-700 rounded px-2 py-1 text-xs font-mono text-zinc-200"
+                            />
+                          </div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-zinc-400 mb-1">Target Models (comma-separated)</label>
+                          <input
+                            value={editAliasTargets}
+                            onChange={(e) => setEditAliasTargets(e.target.value)}
+                            className="w-full bg-[#13161d] border border-zinc-700 rounded px-2 py-1 text-xs font-mono text-zinc-200"
+                            required
+                          />
+                        </div>
+                        {editAliasMode !== 'single' && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                            <div>
+                              <label className="block text-[11px] text-zinc-400 mb-1">
+                                {editAliasMode === 'swarm' ? 'Aggregator Models (required)' : 'Fallback Aggregators (optional)'}
+                              </label>
+                              <input
+                                value={editAliasAggregators}
+                                onChange={(e) => setEditAliasAggregators(e.target.value)}
+                                className="w-full bg-[#13161d] border border-zinc-700 rounded px-2 py-1 text-xs font-mono text-zinc-200"
+                                required={editAliasMode === 'swarm'}
+                              />
+                            </div>
+                            {editAliasMode === 'race' && (
+                              <div>
+                                <label className="block text-[11px] text-zinc-400 mb-1">Hedge Delay ms (0–15000)</label>
+                                <input
+                                  type="number"
+                                  min={0}
+                                  max={15000}
+                                  step={50}
+                                  value={editAliasHedgeDelayMs}
+                                  onChange={(e) => setEditAliasHedgeDelayMs(e.target.value)}
+                                  className="w-full bg-[#13161d] border border-zinc-700 rounded px-2 py-1 text-xs font-mono text-zinc-200"
+                                />
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        <div className="flex justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => setEditingAliasId(null)}
+                            className="px-2.5 py-1 rounded bg-zinc-800 text-zinc-300 cursor-pointer"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="submit"
+                            disabled={savingAlias}
+                            className="px-3 py-1 rounded bg-sky-500 hover:bg-sky-400 text-zinc-950 font-semibold cursor-pointer"
+                          >
+                            {savingAlias ? 'Saving…' : 'Save Alias'}
+                          </button>
+                        </div>
+                      </form>
+                    )}
+
+                    {aliasMode !== 'single' && (
+                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono bg-[#0e1015] border border-zinc-800/80 rounded-lg px-2.5 py-1.5 text-zinc-300">
+                        <span>maxProposers={g.swarmMaxProposers ?? 4}</span>
+                        {aliasMode === 'race' && <span>· hedgeDelay={g.raceHedgeDelayMs ?? 0}ms</span>}
+                        {g.aggregatorModels && g.aggregatorModels.length > 0 && (
+                          <span className="text-indigo-300">
+                            · {aliasMode === 'swarm' ? 'aggregators' : 'fallback'}: {g.aggregatorModels.join(', ')}
+                          </span>
+                        )}
+                      </div>
+                    )}
 
                     <div className="space-y-1.5">
                       <div className="text-[11px] text-zinc-500 uppercase tracking-wider">Failover Sequence</div>
@@ -1419,7 +1757,8 @@ export default function App() {
                       </div>
                     )}
                   </div>
-                ))}
+                  );
+                })}
               </div>
 
               {/* Recent Routed Decisions */}
@@ -1809,6 +2148,14 @@ export default function App() {
                           <td className="py-2.5 px-4 font-sans font-medium text-zinc-200">{u.agent}</td>
                           <td className="py-2.5 px-4 text-sky-300">
                             {u.provider}/{u.served}
+                            {u.swarmGroupId ? (
+                              <span
+                                title={`Fan-out group: ${u.swarmGroupId}`}
+                                className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30"
+                              >
+                                fan-out
+                              </span>
+                            ) : null}
                             {u.maskedCount ? (
                               <span className="ml-2 text-[10px] px-1.5 py-0.5 rounded bg-indigo-500/20 text-indigo-300">
                                 {u.maskedCount} masked
@@ -1817,10 +2164,12 @@ export default function App() {
                           </td>
                           <td className="py-2.5 px-4 text-zinc-300">
                             {u.in.toLocaleString()} / {u.out.toLocaleString()}{' '}
-                            <span className="text-zinc-500">({u.cache_read.toLocaleString()} cached — always 0 on Railways)</span>
+                            <span className="text-zinc-500">({u.ms}ms total)</span>
                           </td>
                           <td className="py-2.5 px-4 text-zinc-300">
-                            {u.tps > 0 ? `${u.tps.toFixed(1)} tok/s · ${u.ttft_ms}ms` : '—'}
+                            {u.tps > 0 || u.ttft_ms > 0
+                              ? `${u.tps > 0 ? `${u.tps.toFixed(1)} tok/s` : '—'} · ${u.ttft_ms > 0 ? `TTFT ${u.ttft_ms}ms` : 'non-stream'}`
+                              : '—'}
                           </td>
                           <td className="py-2.5 px-4 text-emerald-400">{(u.billedTokens ?? u.in + u.out).toLocaleString()} tokens</td>
                           <td className="py-2.5 px-4">

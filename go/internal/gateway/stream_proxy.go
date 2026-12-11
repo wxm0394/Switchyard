@@ -71,21 +71,24 @@ type streamResult struct {
 }
 
 // inspectSSELine parses one SSE "data:" line and reports whether it carries
-// non-whitespace assistant content or a tool_call, plus any usage numbers.
-func inspectSSELine(line string) (hasContent bool, promptTok, compTok, totalTok int, hasUsage bool) {
+// non-whitespace assistant content/tool_call, thinking/reasoning deltas, and any
+// usage numbers.
+func inspectSSELine(line string) (hasContent, hasReasoning bool, promptTok, compTok, totalTok int, hasUsage bool) {
 	trimmed := strings.TrimSpace(line)
 	if !strings.HasPrefix(trimmed, "data:") {
-		return false, 0, 0, 0, false
+		return false, false, 0, 0, 0, false
 	}
 	payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 	if payload == "" || payload == "[DONE]" {
-		return false, 0, 0, 0, false
+		return false, false, 0, 0, 0, false
 	}
 	var chunk struct {
 		Choices []struct {
 			Delta struct {
-				Content   string `json:"content"`
-				ToolCalls []struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				Reasoning        string `json:"reasoning"`
+				ToolCalls        []struct {
 					ID string `json:"id"`
 				} `json:"tool_calls"`
 			} `json:"delta"`
@@ -97,11 +100,14 @@ func inspectSSELine(line string) (hasContent bool, promptTok, compTok, totalTok 
 		} `json:"usage"`
 	}
 	if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-		return false, 0, 0, 0, false
+		return false, false, 0, 0, 0, false
 	}
 	for _, ch := range chunk.Choices {
 		if strings.TrimSpace(ch.Delta.Content) != "" || len(ch.Delta.ToolCalls) > 0 {
 			hasContent = true
+		}
+		if strings.TrimSpace(ch.Delta.ReasoningContent) != "" || strings.TrimSpace(ch.Delta.Reasoning) != "" {
+			hasReasoning = true
 		}
 	}
 	if chunk.Usage != nil {
@@ -114,7 +120,7 @@ func inspectSSELine(line string) (hasContent bool, promptTok, compTok, totalTok 
 			totalTok = promptTok + compTok
 		}
 	}
-	return hasContent, promptTok, compTok, totalTok, hasUsage
+	return hasContent, hasReasoning, promptTok, compTok, totalTok, hasUsage
 }
 
 // callUpstreamStream implements two-phase commit-on-first-content SSE streaming:
@@ -280,7 +286,7 @@ func (g *Gateway) callUpstreamStream(
 	for {
 		line, readErr := reader.ReadString('\n')
 		if len(line) > 0 {
-			hasContent, pTok, cTok, totTok, hasUsage := inspectSSELine(line)
+			hasContent, hasReasoning, pTok, cTok, totTok, hasUsage := inspectSSELine(line)
 			if hasUsage {
 				if totTok > 0 {
 					res.totalTokens = totTok
@@ -296,6 +302,12 @@ func (g *Gateway) callUpstreamStream(
 				pendingLines = append(pendingLines, line)
 				if hasContent {
 					commit()
+				} else if hasReasoning {
+					// Thinking/reasoning models emit reasoning_content/reasoning
+					// deltas before final content. Reset the watchdog so active
+					// thinking is not killed by firstTokenTimeout, while staying
+					// uncommitted so reasoning-only failures still fail over.
+					watchdog.Reset(idleChunkTimeout)
 				}
 			} else {
 				// Reset per-chunk idle watchdog on every received line.

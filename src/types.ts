@@ -37,6 +37,14 @@ export interface SubscriptionWindow {
   resetAt: string;
 }
 
+export interface KeyPacingSnapshot {
+  rpmLimit: number;
+  adaptiveGapMs: number;
+  paced: boolean;
+  waitMs: number;
+  reason?: string;
+}
+
 export interface SubscriptionAccount {
   id: string;
   provider: string;
@@ -45,6 +53,10 @@ export interface SubscriptionAccount {
   active: boolean;
   credits?: string | null;
   windows: SubscriptionWindow[];
+  rpmLimit?: number;
+  pacing?: KeyPacingSnapshot;
+  keyState?: string;
+  consecutive429?: number;
 }
 
 export interface ProviderItem {
@@ -115,10 +127,17 @@ export interface AdaptiveOverviewState {
   pools: Record<string, AdaptiveRouteWeight[]>;
 }
 
+export type AliasMode = 'single' | 'swarm' | 'race';
+
 export interface RoutingGroup {
   id: string;
+  aliasId?: string;
   name: string;
   routing: 'smart' | 'order' | 'rotate' | 'usage' | 'pace';
+  mode?: AliasMode;
+  aggregatorModels?: string[];
+  swarmMaxProposers?: number;
+  raceHedgeDelayMs?: number;
   members: string[];
   rules: RoutingRule[];
   adaptiveWeights?: AdaptiveRouteWeight[];
@@ -149,6 +168,7 @@ export interface UsageCallRecord {
   providerKeyName?: string;
   providerAccount?: string;
   maskedCount?: number;
+  swarmGroupId?: string;
   err?: string;
 }
 
