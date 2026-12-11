@@ -1,6 +1,8 @@
 import type {
   AdaptiveOverviewState,
   AgentItem,
+  AliasMode,
+  KeyPacingSnapshot,
   CatalogWatchState,
   CostSummaryState,
   GatewayDiagnosticsState,
@@ -81,6 +83,7 @@ export interface GoOverviewResponse {
     keyState: string;
     cooldownUntil: string | null;
     consecutive429: number;
+    rpmLimit?: number;
     baseUrl: string;
     createdAt: string;
     counters?: {
@@ -88,6 +91,7 @@ export interface GoOverviewResponse {
       BilledTokensToday?: number;
       FallbackTokensToday?: number;
     };
+    pacing?: KeyPacingSnapshot;
   }>;
   routes: Array<{
     id: string;
@@ -145,6 +149,10 @@ export interface GoOverviewResponse {
     failedTargets: string[];
     verifiedTargets: string[];
     untestedTargets: string[];
+    mode?: AliasMode;
+    aggregatorModels?: string[];
+    swarmMaxProposers?: number;
+    raceHedgeDelayMs?: number;
   }>;
   logs: Array<{
     RequestID: string;
@@ -162,6 +170,8 @@ export interface GoOverviewResponse {
     CostUSD: number | null;
     UsageSource: string;
     LatencyMs: number;
+    TTFTMs?: number | null;
+    SwarmGroupID?: string;
     StatusCode: number;
     ValidatorResult: string;
     PreviewPrompt: string;
@@ -256,6 +266,10 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
       plan: k.keyMask || 'unconfigured',
       active: k.keyState === 'healthy',
       credits: dailyLimit ? `${billedToday.toLocaleString()} / ${dailyLimit.toLocaleString()} tok` : `${billedToday.toLocaleString()} tok today`,
+      rpmLimit: k.rpmLimit ?? 0,
+      pacing: k.pacing,
+      keyState: k.keyState,
+      consecutive429: k.consecutive429,
       windows: [
         {
           label: `Key state: ${k.keyState}`,
@@ -276,8 +290,13 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
 
   const groups: RoutingGroup[] = (overview.aliases || []).map((a) => ({
     id: a.alias,
+    aliasId: a.id,
     name: a.description || a.alias,
     routing: 'rotate',
+    mode: a.mode || 'single',
+    aggregatorModels: a.aggregatorModels || [],
+    swarmMaxProposers: a.swarmMaxProposers ?? 4,
+    raceHedgeDelayMs: a.raceHedgeDelayMs ?? 0,
     members: a.targetModels || [],
     adaptiveWeights: adaptiveState.pools?.[a.alias] || [],
     rules: [
@@ -333,7 +352,7 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
     out: Math.max(0, (l.BilledTokens || 0) - (l.EstimatedTokens || 0)),
     cache_read: 0,
     ms: l.LatencyMs || 0,
-    ttft_ms: 0,
+    ttft_ms: l.TTFTMs ?? 0,
     tps: l.LatencyMs > 0 && l.BilledTokens > 0 ? Math.round((l.BilledTokens / l.LatencyMs) * 1000) : 0,
     billedTokens: l.BilledTokens || 0,
     validator: l.ValidatorResult || 'pass',
@@ -341,6 +360,7 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
     status: l.StatusCode || 200,
     ep: '/v1/chat/completions',
     session: l.SessionKey || '-',
+    swarmGroupId: l.SwarmGroupID || undefined,
   }));
 
   const sessionMap = new Map<string, AgentSessionItem>();
@@ -495,14 +515,52 @@ export async function resetGatewayKey(id: string): Promise<void> {
   });
 }
 
+export async function patchGatewayKey(
+  id: string,
+  patch: {
+    name?: string;
+    providerType?: string;
+    baseUrl?: string;
+    rawApiKey?: string;
+    rpmLimit?: number;
+  }
+): Promise<void> {
+  await gatewayFetch(`/api/gateway/keys/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
 export async function createGatewayAlias(payload: {
   alias: string;
   targetModels: string[];
   description?: string;
+  mode?: AliasMode;
+  aggregatorModels?: string[];
+  swarmMaxProposers?: number;
+  raceHedgeDelayMs?: number;
 }): Promise<void> {
   await gatewayFetch('/api/gateway/aliases', {
     method: 'POST',
     body: JSON.stringify(payload),
+  });
+}
+
+export async function patchGatewayAlias(
+  id: string,
+  patch: {
+    alias?: string;
+    description?: string;
+    targetModels?: string[];
+    mode?: AliasMode;
+    aggregatorModels?: string[];
+    swarmMaxProposers?: number;
+    raceHedgeDelayMs?: number;
+  }
+): Promise<void> {
+  await gatewayFetch(`/api/gateway/aliases/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
   });
 }
 

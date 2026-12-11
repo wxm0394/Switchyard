@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/wxm0394/Switchyard/internal/scheduler"
 )
 
 // TestTwoPhaseStreamFlushesBeforeUpstreamFinishes proves true live streaming:
@@ -258,5 +260,89 @@ func TestTwoPhaseStreamIdleWatchdogAndReset(t *testing.T) {
 	}
 	if elapsed > 1*time.Second {
 		t.Fatalf("idle watchdog should have terminated stalled stream quickly, took %v", elapsed)
+	}
+}
+
+// TestTwoPhaseStreamReasoningResetsWatchdogThenCommits verifies that thinking
+// models emitting delta.reasoning_content / delta.reasoning reset the pre-commit
+// watchdog so active thinking beyond firstTokenTimeout is not killed, and then
+// commit cleanly once actual content arrives.
+func TestTwoPhaseStreamReasoningResetsWatchdogThenCommits(t *testing.T) {
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		// 5 reasoning chunks spaced 35ms apart = 175ms > 100ms firstTokenTimeout.
+		for i := 0; i < 5; i++ {
+			if i%2 == 0 {
+				_, _ = w.Write([]byte("data: {\"id\":\"r1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"step\"}}]}\n\n"))
+			} else {
+				_, _ = w.Write([]byte("data: {\"id\":\"r1\",\"choices\":[{\"delta\":{\"reasoning\":\"thought\"}}]}\n\n"))
+			}
+			flusher.Flush()
+			time.Sleep(35 * time.Millisecond)
+		}
+		_, _ = w.Write([]byte("data: {\"id\":\"r1\",\"choices\":[{\"delta\":{\"content\":\"final answer\"},\"finish_reason\":\"stop\"}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		flusher.Flush()
+	}))
+	defer up.Close()
+
+	gw, mem := testGateway(t, up.URL+"/v1")
+	routes, _ := mem.ListRoutes()
+	keys, _ := mem.ListKeys()
+	cand := scheduler.Candidate{Route: routes[0], Key: keys[0]}
+
+	rec := httptest.NewRecorder()
+	res := gw.callUpstreamStream(
+		context.Background(),
+		rec,
+		cand,
+		[]byte(`{"model":"coder","stream":true,"messages":[{"role":"user","content":"think"}]}`),
+		"openai",
+		"coder",
+		10,
+		100,                  // firstTokenTimeoutMs = 100ms (< 175ms thinking phase)
+		100*time.Millisecond, // idleChunkTimeout = 100ms (> 35ms chunk spacing)
+	)
+	if !res.committed || res.upstreamErr != nil {
+		t.Fatalf("expected reasoning stream to survive and commit, got committed=%v err=%+v", res.committed, res.upstreamErr)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"reasoning_content":"step"`) || !strings.Contains(body, `"content":"final answer"`) {
+		t.Fatalf("expected both reasoning preamble and final content in stream, got: %s", body)
+	}
+}
+
+// TestTwoPhaseStreamReasoningOnlyStillFailsOver verifies that a stream that only
+// emits reasoning deltas and closes without any content/tool_calls stays
+// uncommitted and cleanly fails over to the next candidate.
+func TestTwoPhaseStreamReasoningOnlyStillFailsOver(t *testing.T) {
+	reasoningOnlyUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: {\"id\":\"r1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking forever...\"}}]}\n\n"))
+		flusher.Flush()
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		flusher.Flush()
+	}))
+	defer reasoningOnlyUp.Close()
+
+	healthyUp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		flusher := w.(http.Flusher)
+		_, _ = w.Write([]byte("data: {\"id\":\"r2\",\"choices\":[{\"delta\":{\"content\":\"recovered\"},\"finish_reason\":\"stop\"}]}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+		flusher.Flush()
+	}))
+	defer healthyUp.Close()
+
+	gw, _ := testGatewayTwoRoutes(t, reasoningOnlyUp.URL+"/v1", healthyUp.URL+"/v1")
+	rec := httptest.NewRecorder()
+	gw.HandleChat(rec, streamChatRequest(`{"model":"coder","stream":true,"messages":[{"role":"user","content":"solve"}]}`))
+	if rec.Code != 200 {
+		t.Fatalf("expected HTTP 200 after failover from reasoning-only stream, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"content":"recovered"`) {
+		t.Fatalf("expected failover response from second candidate, got: %s", rec.Body.String())
 	}
 }
