@@ -106,6 +106,40 @@ func (h *swarmUpstreamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		_, _ = w.Write([]byte(`{"error":{"message":"unknown model"}}`))
 		return
 	}
+	if streamReq, _ := req["stream"].(bool); streamReq {
+		var parsed struct {
+			ID      string `json:"id"`
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+				TotalTokens      int `json:"total_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal([]byte(resp), &parsed) == nil && len(parsed.Choices) > 0 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(200)
+			c1, _ := json.Marshal(map[string]interface{}{
+				"id": parsed.ID, "object": "chat.completion.chunk", "model": model,
+				"choices": []map[string]interface{}{{"index": 0, "delta": map[string]interface{}{"role": "assistant", "content": parsed.Choices[0].Message.Content}, "finish_reason": "stop"}},
+			})
+			_, _ = w.Write([]byte("data: " + string(c1) + "\n\n"))
+			if parsed.Usage != nil {
+				c2, _ := json.Marshal(map[string]interface{}{
+					"id": parsed.ID, "object": "chat.completion.chunk", "model": model,
+					"choices": []map[string]interface{}{},
+					"usage":   parsed.Usage,
+				})
+				_, _ = w.Write([]byte("data: " + string(c2) + "\n\n"))
+			}
+			_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(200)
 	_, _ = w.Write([]byte(resp))
@@ -538,9 +572,9 @@ func TestSwarmStreamingResponse(t *testing.T) {
 	}
 	up := httptest.NewServer(handler)
 	defer up.Close()
-	gw, _ := swarmTestGateway(t, up.URL+"/v1")
+	gw, mem := swarmTestGateway(t, up.URL+"/v1")
 
-	// stream=true request → swarm must return a synthesized SSE stream.
+	// stream=true request → swarm streams the aggregator response live via SSE.
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
 		strings.NewReader(`{"model":"swarm","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("Authorization", "Bearer sk-portal-test")
@@ -553,6 +587,9 @@ func TestSwarmStreamingResponse(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
 		t.Fatalf("Content-Type = %q, want text/event-stream", ct)
 	}
+	if rec.Header().Get("X-Gateway-TTFT-Ms") == "" {
+		t.Fatalf("expected X-Gateway-TTFT-Ms header for live streamed aggregator")
+	}
 	body := rec.Body.String()
 	if !strings.Contains(body, "Streamed final answer") {
 		t.Fatalf("SSE body must contain the aggregator answer, got: %s", body)
@@ -560,9 +597,14 @@ func TestSwarmStreamingResponse(t *testing.T) {
 	if !strings.Contains(body, "data: [DONE]") {
 		t.Fatalf("SSE body must end with [DONE], got: %s", body)
 	}
-	// The usage chunk must carry the summed total (100+110+200=410).
-	if !strings.Contains(body, `"total_tokens":410`) {
-		t.Fatalf("SSE body must carry summed total_tokens 410, got: %s", body)
+	// Audit rows across the swarm group must sum to 100+110+200=410 billed tokens.
+	logs, _ := mem.ListAudit(10, 0)
+	summed := 0
+	for _, l := range logs {
+		summed += l.BilledTokens
+	}
+	if summed != 410 {
+		t.Fatalf("summed audit billed tokens = %d, want 410", summed)
 	}
 }
 

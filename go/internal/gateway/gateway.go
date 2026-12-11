@@ -861,6 +861,20 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 		}
 		ordered = g.Rotator.ReorderForRotation(candidates, poolKey, scheduler.SizeClassOf(cls.EstimatedTokens), kaggleID, billedByKey)
 	}
+	if cls.IsExplicitSession {
+		stickyStatus := "miss"
+		if affinityPinned && len(ordered) > 0 && ordered[0].IsSticky {
+			stickyStatus = "hit"
+		} else {
+			for _, c := range ordered {
+				if c.IsSticky {
+					stickyStatus = "demoted"
+					break
+				}
+			}
+		}
+		w.Header().Set("x-gateway-session-sticky", stickyStatus)
+	}
 	stream := false
 	if v, ok := raw["stream"].(bool); ok {
 		stream = v

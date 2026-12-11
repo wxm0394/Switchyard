@@ -16,6 +16,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/wxm0394/Multi-Armed-Bandit/bridge"
 	"github.com/wxm0394/Switchyard/internal/scheduler"
 	"github.com/wxm0394/Switchyard/internal/store"
 	"github.com/wxm0394/Switchyard/internal/upstream"
@@ -42,7 +43,10 @@ type swarmSubCall struct {
 	usage         int // billed tokens (total_tokens)
 	promptTok     int
 	completionTok int
+	hasUsageSplit bool
 	latencyMs     int
+	ttftMs        int
+	streamed      bool
 	role          string // e.g. "swarm:proposer:<model> (200)"
 	valid         bool
 }
@@ -55,15 +59,15 @@ func newSwarmGroupID() string {
 	return fmt.Sprintf("swarm-%x", b)
 }
 
-// swarmDirectBody builds a non-streaming request body from the client's
-// original body without modifying messages or max_tokens. Used when
-// degrading from 0 valid proposals directly to an aggregator, or in race mode.
-func swarmDirectBody(origBody []byte) ([]byte, error) {
+// swarmDirectBody builds a request body from the client's original body
+// without modifying messages or max_tokens. Used when degrading from 0 valid
+// proposals directly to an aggregator, or in race mode.
+func swarmDirectBody(origBody []byte, stream bool) ([]byte, error) {
 	reqBody := map[string]interface{}{}
 	if err := json.Unmarshal(origBody, &reqBody); err != nil {
 		return nil, err
 	}
-	reqBody["stream"] = false
+	reqBody["stream"] = stream
 	delete(reqBody, "tools")
 	delete(reqBody, "tool_choice")
 	return json.Marshal(reqBody)
@@ -96,12 +100,12 @@ func swarmProposalBody(origBody []byte, raw map[string]interface{}) ([]byte, err
 // messages with the synthesis prompt merged into the trailing user turn
 // (when it is a plain-string user message) to avoid consecutive user turns
 // that many upstream chat templates handle poorly.
-func swarmAggregatorBody(origBody []byte, raw map[string]interface{}, proposals []string) ([]byte, error) {
+func swarmAggregatorBody(origBody []byte, raw map[string]interface{}, proposals []string, stream bool) ([]byte, error) {
 	reqBody := map[string]interface{}{}
 	if err := json.Unmarshal(origBody, &reqBody); err != nil {
 		return nil, err
 	}
-	reqBody["stream"] = false
+	reqBody["stream"] = stream
 	delete(reqBody, "tools")
 	delete(reqBody, "tool_choice")
 	// Keep the client's max_tokens as-is (do not set if absent).
@@ -330,9 +334,47 @@ func swarmGroupCandidatesByModel(cands []scheduler.Candidate) map[string][]sched
 	return out
 }
 
-// trySwarmAggregators attempts configured aggregators in config order (and
-// across all healthy routes for each modelID), respecting swarmTotalDeadline.
-// When proposals is non-empty, it validates against collapsed short answers.
+// orderAggregatorsWithAffinity flattens aggregator candidates in configured
+// model order and, when the session has a sticky aggregator route that is
+// currently healthy and unpaced, promotes it to index 0 so multi-turn
+// conversations stay on the same aggregator voice and hit prefix cache.
+func (g *Gateway) orderAggregatorsWithAffinity(
+	cls scheduler.Classification,
+	modelOrder []string,
+	byModel map[string][]scheduler.Candidate,
+) ([]scheduler.Candidate, bool) {
+	var ordered []scheduler.Candidate
+	for _, modelID := range modelOrder {
+		ordered = append(ordered, byModel[modelID]...)
+	}
+	if !cls.IsExplicitSession || len(ordered) <= 1 {
+		return ordered, false
+	}
+	affRouteID, _, ok, _ := g.Store.GetAffinity(cls.SessionKey + ":agg")
+	if !ok || affRouteID == "" {
+		return ordered, false
+	}
+	now := time.Now()
+	pacer := g.keyPacer()
+	for i := range ordered {
+		if ordered[i].Route.ID == affRouteID {
+			if wait, _ := pacer.Check(ordered[i].Key.ID, ordered[i].Key.RPMLimit, now); wait > 0 {
+				return ordered, false
+			}
+			aff := ordered[i]
+			aff.IsSticky = true
+			copy(ordered[1:i+1], ordered[0:i])
+			ordered[0] = aff
+			return ordered, true
+		}
+	}
+	return ordered, false
+}
+
+// trySwarmAggregators attempts configured aggregators in config order (with
+// session affinity promotion when healthy and unpaced), respecting
+// swarmTotalDeadline. When proposals is non-empty, it validates against
+// collapsed short answers.
 func (g *Gateway) trySwarmAggregators(
 	ctx context.Context,
 	alias store.Alias,
@@ -348,24 +390,126 @@ func (g *Gateway) trySwarmAggregators(
 ) *swarmSubCall {
 	aggregatorCands, _ := g.selectCandidates(cls, "", alias.AggregatorModels, enabledRoutes, keys, cfg)
 	aggregatorByModel := swarmGroupCandidatesByModel(aggregatorCands)
+	ordered, _ := g.orderAggregatorsWithAffinity(cls, alias.AggregatorModels, aggregatorByModel)
 
-	for _, modelID := range alias.AggregatorModels {
-		cands := aggregatorByModel[modelID]
-		for _, ac := range cands {
-			rem := swarmTotalDeadline - time.Since(start)
-			if rem <= 0 {
-				return nil
-			}
-			if ctx.Err() != nil {
-				return nil
-			}
-			sc := g.tryOneAggregator(ctx, ac, reqBody, proposals, rolePrefix, rfType, cls, rem)
-			if sc != nil {
-				return sc
-			}
+	for _, ac := range ordered {
+		rem := swarmTotalDeadline - time.Since(start)
+		if rem <= 0 {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		sc := g.tryOneAggregator(ctx, ac, reqBody, proposals, rolePrefix, rfType, cls, rem)
+		if sc != nil {
+			return sc
 		}
 	}
 	return nil
+}
+
+// trySwarmAggregatorsStream executes the aggregator stage using two-phase
+// commit-on-first-content live SSE streaming (callUpstreamStream). Before the
+// first content/tool_call chunk arrives, any error or empty stream fails over
+// cleanly to the next aggregator candidate. Once committed, chunks flush live
+// to w with real TTFT and the 20s idle watchdog. Returns (subCall, clientAborted).
+func (g *Gateway) trySwarmAggregatorsStream(
+	ctx context.Context,
+	w http.ResponseWriter,
+	alias store.Alias,
+	reqBody []byte,
+	displayModel string,
+	rolePrefix string,
+	cls scheduler.Classification,
+	enabledRoutes []scheduler.Route,
+	keys map[string]scheduler.ProviderKey,
+	cfg scheduler.SchedulerConfig,
+	start time.Time,
+) (*swarmSubCall, bool) {
+	aggregatorCands, _ := g.selectCandidates(cls, "", alias.AggregatorModels, enabledRoutes, keys, cfg)
+	aggregatorByModel := swarmGroupCandidatesByModel(aggregatorCands)
+	ordered, stickyHit := g.orderAggregatorsWithAffinity(cls, alias.AggregatorModels, aggregatorByModel)
+	if cls.IsExplicitSession {
+		if stickyHit {
+			w.Header().Set("x-gateway-session-sticky", "hit")
+		} else {
+			w.Header().Set("x-gateway-session-sticky", "miss")
+		}
+	}
+
+	for _, ac := range ordered {
+		rem := swarmTotalDeadline - time.Since(start)
+		if rem <= 0 || ctx.Err() != nil {
+			return nil, false
+		}
+		sc, aborted := g.tryOneAggregatorStream(ctx, w, ac, reqBody, displayModel, rolePrefix, cls, rem)
+		if aborted {
+			return nil, true
+		}
+		if sc != nil {
+			return sc, false
+		}
+	}
+	return nil, false
+}
+
+func (g *Gateway) tryOneAggregatorStream(
+	ctx context.Context,
+	w http.ResponseWriter,
+	ac scheduler.Candidate,
+	reqBody []byte,
+	displayModel string,
+	rolePrefix string,
+	cls scheduler.Classification,
+	remaining time.Duration,
+) (*swarmSubCall, bool) {
+	if ac.Route.CircuitState == "half_open" {
+		if !g.acquireHalfOpen(ac.Route.ID) {
+			return nil, false
+		}
+		defer g.releaseHalfOpen(ac.Route.ID)
+	}
+	tier := upstream.TimeoutTierFor(ac.Route.ID, ac.Route.Name, ac.Route.ModelID, ac.Route.UpstreamModel, ac.Route.BaseURL, ac.Route.TaskRole, true)
+	timeoutMs := tier.TimeoutMs
+	if remMs := int(remaining.Milliseconds()); remMs < timeoutMs {
+		timeoutMs = remMs
+	}
+	if timeoutMs <= 0 {
+		return nil, false
+	}
+	g.keyPacer().RecordDispatch(ac.Key.ID, ac.Key.RPMLimit, time.Now())
+	callStart := time.Now()
+	sr := g.callUpstreamStream(ctx, w, ac, reqBody, "openai", displayModel, cls.EstimatedTokens, timeoutMs, streamIdleChunkTimeout)
+	latencyMs := int(time.Since(callStart).Milliseconds())
+	sizeClass := scheduler.SizeClassOf(cls.EstimatedTokens)
+	if !sr.committed {
+		if sr.clientAborted {
+			return nil, true
+		}
+		if sr.emptyStream {
+			_ = g.Store.RecordFailure(ac.Route.ID, ac.Key.ID, "fail_empty_content", "Streaming aggregator response carried no assistant content or tool_calls", latencyMs, false)
+			g.observe(ac, sizeClass, bridge.CategoryEmptyStream, time.Since(callStart), true)
+			return nil, false
+		}
+		if sr.upstreamErr != nil {
+			g.applyFailure(ac, sr.upstreamErr, sr.statusCode, latencyMs)
+			g.observe(ac, sizeClass, string(sr.upstreamErr.Category), time.Since(callStart), true)
+		}
+		return nil, false
+	}
+	return &swarmSubCall{
+		cand:          ac,
+		status:        200,
+		usage:         sr.totalTokens,
+		promptTok:     sr.promptTokens,
+		completionTok: sr.completionTokens,
+		hasUsageSplit: sr.hasUsageSplit,
+		latencyMs:     latencyMs,
+		ttftMs:        sr.ttftMs,
+		streamed:      true,
+		role:          fmt.Sprintf("%s:%s (200 stream)", rolePrefix, ac.Route.ModelID),
+		valid:         true,
+	}, false
 }
 
 // tryOneAggregator executes a single aggregator candidate attempt, releasing
@@ -577,11 +721,29 @@ func (g *Gateway) serveSwarm(w http.ResponseWriter, r *http.Request, raw map[str
 		propCancel()
 	}
 
+	stream := false
+	if s, ok := raw["stream"].(bool); ok {
+		stream = s
+	}
+
 	// ---- Degradation ladder ----
 	if len(validProposals) == 0 {
 		// c. No valid proposals -> degrade to calling an aggregator directly
 		// with the original prompt before giving up with 503.
-		if directBody, err := swarmDirectBody(bodyBytes); err == nil {
+		if stream {
+			if directBody, err := swarmDirectBody(bodyBytes, true); err == nil {
+				w.Header().Set("x-gateway-swarm", "fallback-aggregator")
+				aggRes, aborted := g.trySwarmAggregatorsStream(r.Context(), w, alias, directBody, displayModel, "swarm:fallback-aggregator", cls, enabledRoutes, keys, cfg, start)
+				if aborted {
+					return
+				}
+				if aggRes != nil {
+					g.recordSwarmAuditAndMetrics(raw, token, cls, nil, aggRes, groupID)
+					return
+				}
+				w.Header().Set("x-gateway-swarm", "on")
+			}
+		} else if directBody, err := swarmDirectBody(bodyBytes, false); err == nil {
 			if aggRes := g.trySwarmAggregators(r.Context(), alias, directBody, nil, "swarm:fallback-aggregator", rfType, cls, enabledRoutes, keys, cfg, start); aggRes != nil {
 				w.Header().Set("x-gateway-swarm", "fallback-aggregator")
 				g.finalizeSwarm(w, r, raw, token, displayModel, cls, aggRes.body, nil, aggRes, groupID, start)
@@ -605,11 +767,23 @@ func (g *Gateway) serveSwarm(w http.ResponseWriter, r *http.Request, raw map[str
 		proposalContents = append(proposalContents, content)
 	}
 
-	aggBody, err := swarmAggregatorBody(bodyBytes, raw, proposalContents)
-	if err == nil {
-		if aggregatorResult := g.trySwarmAggregators(r.Context(), alias, aggBody, proposalContents, "swarm:aggregator", rfType, cls, enabledRoutes, keys, cfg, start); aggregatorResult != nil {
-			g.finalizeSwarm(w, r, raw, token, displayModel, cls, aggregatorResult.body, validProposals, aggregatorResult, groupID, start)
-			return
+	if stream {
+		if aggBody, err := swarmAggregatorBody(bodyBytes, raw, proposalContents, true); err == nil {
+			aggRes, aborted := g.trySwarmAggregatorsStream(r.Context(), w, alias, aggBody, displayModel, "swarm:aggregator", cls, enabledRoutes, keys, cfg, start)
+			if aborted {
+				return
+			}
+			if aggRes != nil {
+				g.recordSwarmAuditAndMetrics(raw, token, cls, validProposals, aggRes, groupID)
+				return
+			}
+		}
+	} else {
+		if aggBody, err := swarmAggregatorBody(bodyBytes, raw, proposalContents, false); err == nil {
+			if aggregatorResult := g.trySwarmAggregators(r.Context(), alias, aggBody, proposalContents, "swarm:aggregator", rfType, cls, enabledRoutes, keys, cfg, start); aggregatorResult != nil {
+				g.finalizeSwarm(w, r, raw, token, displayModel, cls, aggregatorResult.body, validProposals, aggregatorResult, groupID, start)
+				return
+			}
 		}
 	}
 
@@ -617,11 +791,10 @@ func (g *Gateway) serveSwarm(w http.ResponseWriter, r *http.Request, raw map[str
 	g.finalizeSwarm(w, r, raw, token, displayModel, cls, validProposals[0].body, validProposals, nil, groupID, start)
 }
 
-// finalizeSwarm writes the final response, sums usage across all
-// sub-calls, writes audit rows, and records success/failure metrics.
-func (g *Gateway) finalizeSwarm(w http.ResponseWriter, r *http.Request, raw map[string]interface{}, token *store.ClientToken, displayModel string, cls scheduler.Classification, respBody []byte, proposals []swarmSubCall, aggregator *swarmSubCall, groupID string, start time.Time) {
-	// Sum usage across all successful sub-calls.
-	var totalPrompt, totalCompletion, totalBilled int
+// recordSwarmAuditAndMetrics sums usage across successful sub-calls, writes
+// audit rows (including real TTFTMs for streamed aggregators), updates
+// metrics/pacer/bandit, and persists aggregator session affinity.
+func (g *Gateway) recordSwarmAuditAndMetrics(raw map[string]interface{}, token *store.ClientToken, cls scheduler.Classification, proposals []swarmSubCall, aggregator *swarmSubCall, groupID string) (totalPrompt, totalCompletion, totalBilled int) {
 	var allSubCalls []swarmSubCall
 	for _, p := range proposals {
 		if p.valid {
@@ -638,17 +811,16 @@ func (g *Gateway) finalizeSwarm(w http.ResponseWriter, r *http.Request, raw map[
 		totalBilled += aggregator.usage
 	}
 
-	// Replace the response body's usage with the summed totals.
-	respBody = swarmReplaceUsage(respBody, totalPrompt, totalCompletion, totalBilled)
-
-	// Write audit rows: one per successful sub-call, all linked by the
-	// same swarm_group_id.
 	rawModel := strings.TrimSpace(stringVal(raw["model"]))
 	msgs := parseMessages(raw["messages"])
 	tokenIncrement := 0
 	for _, sc := range allSubCalls {
 		var costUSD *float64
-		if p, c, ok := parseUsageSplit(sc.body, false); ok {
+		if sc.hasUsageSplit {
+			if v, found := CostFor(sc.cand.Route.ModelID, int64(sc.promptTok), int64(sc.completionTok)); found {
+				costUSD = &v
+			}
+		} else if p, c, ok := parseUsageSplit(sc.body, false); ok {
 			if v, found := CostFor(sc.cand.Route.ModelID, int64(p), int64(c)); found {
 				costUSD = &v
 			}
@@ -661,27 +833,47 @@ func (g *Gateway) finalizeSwarm(w http.ResponseWriter, r *http.Request, raw map[
 		}
 		tokenIncrement += billed
 		chainJSON, _ := json.Marshal([]string{sc.role})
+		var ttftPtr *int
+		validatorRes := "pass"
+		if sc.streamed {
+			v := sc.ttftMs
+			ttftPtr = &v
+			validatorRes = "unverified"
+		}
 		_ = g.Store.AddAudit(store.AuditRow{
 			RequestID: newRequestID(), Timestamp: time.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00"),
 			SessionKey: cls.SessionKey, ClientTokenID: token.ID, ClientTokenName: token.Name,
 			DetectedTaskType: cls.TaskType, IsPrivate: cls.IsPrivate,
 			SelectedProviderKeyID: sc.cand.Key.ID, SelectedRouteID: sc.cand.Route.ID, SelectedModelID: sc.cand.Route.ModelID,
 			FailoverChainJSON: string(chainJSON), EstimatedTokens: cls.EstimatedTokens, BilledTokens: billed, CostUSD: costUSD,
-			UsageSource: usageSource, LatencyMs: sc.latencyMs, StatusCode: 200, ValidatorResult: "pass",
+			UsageSource: usageSource, LatencyMs: sc.latencyMs, TTFTMs: ttftPtr, StatusCode: 200, ValidatorResult: validatorRes,
 			PreviewPrompt: previewPrompt(msgs), RequestedModel: rawModel, SwarmGroupID: groupID,
 		})
 		_ = g.Store.RecordSuccess(sc.cand.Route.ID, sc.cand.Key.ID, billed, 0, sc.latencyMs)
-		g.observe(sc.cand, scheduler.SizeClassOf(cls.EstimatedTokens), "ok", time.Duration(sc.latencyMs)*time.Millisecond, false)
+		g.observe(sc.cand, scheduler.SizeClassOf(cls.EstimatedTokens), "ok", time.Duration(sc.latencyMs)*time.Millisecond, sc.streamed)
 		_ = g.Store.ResetKey429(sc.cand.Key.ID)
 		g.keyPacer().RecordSuccess(sc.cand.Key.ID)
 	}
 
-	// Increment the client token's usage once with the summed billed total.
+	if aggregator != nil && cls.IsExplicitSession {
+		_ = g.Store.SetAffinity(cls.SessionKey+":agg", aggregator.cand.Route.ID, aggregator.cand.Key.ID, 1800)
+	}
 	_ = g.Store.IncrementTokenUsage(token.ID, tokenIncrement)
+	return totalPrompt, totalCompletion, totalBilled
+}
+
+// finalizeSwarm writes the final buffered response, sums usage across all
+// sub-calls, writes audit rows, and records success/failure metrics.
+func (g *Gateway) finalizeSwarm(w http.ResponseWriter, r *http.Request, raw map[string]interface{}, token *store.ClientToken, displayModel string, cls scheduler.Classification, respBody []byte, proposals []swarmSubCall, aggregator *swarmSubCall, groupID string, start time.Time) {
+	totalPrompt, totalCompletion, totalBilled := g.recordSwarmAuditAndMetrics(raw, token, cls, proposals, aggregator, groupID)
+
+	// Replace the response body's usage with the summed totals.
+	respBody = swarmReplaceUsage(respBody, totalPrompt, totalCompletion, totalBilled)
 
 	// Write the final response. When the client requested streaming
 	// (raw["stream"] == true), synthesize an SSE replay from the final
-	// non-streaming body.
+	// non-streaming body (used when only 1 proposal succeeded or all
+	// streaming aggregators failed before commit).
 	stream := false
 	if s, ok := raw["stream"].(bool); ok {
 		stream = s

@@ -52,7 +52,7 @@ func (g *Gateway) serveRace(w http.ResponseWriter, r *http.Request, raw map[stri
 		}
 	}
 
-	raceBody, err := swarmDirectBody(bodyBytes)
+	raceBody, err := swarmDirectBody(bodyBytes, false)
 	if err != nil {
 		g.chatError(w, "openai", 400, "failed to build race body: "+err.Error(), "invalid_request_error", "bad_request")
 		return
@@ -205,9 +205,27 @@ func (g *Gateway) serveRace(w http.ResponseWriter, r *http.Request, raw map[stri
 		cancel()
 	}
 
+	stream := false
+	if s, ok := raw["stream"].(bool); ok {
+		stream = s
+	}
+
 	// Fallback to aggregatorModels when all racers failed (or pool was empty).
 	if winner == nil && len(alias.AggregatorModels) > 0 {
-		if aggRes := g.trySwarmAggregators(r.Context(), alias, raceBody, nil, "race:fallback-aggregator", rfType, cls, enabledRoutes, keys, cfg, start); aggRes != nil {
+		if stream {
+			if directStreamBody, err := swarmDirectBody(bodyBytes, true); err == nil {
+				w.Header().Set("x-gateway-race", "fallback-aggregator")
+				aggRes, aborted := g.trySwarmAggregatorsStream(r.Context(), w, alias, directStreamBody, displayModel, "race:fallback-aggregator", cls, enabledRoutes, keys, cfg, start)
+				if aborted {
+					return
+				}
+				if aggRes != nil {
+					g.recordSwarmAuditAndMetrics(raw, token, cls, nil, aggRes, groupID)
+					return
+				}
+				w.Header().Set("x-gateway-race", "on")
+			}
+		} else if aggRes := g.trySwarmAggregators(r.Context(), alias, raceBody, nil, "race:fallback-aggregator", rfType, cls, enabledRoutes, keys, cfg, start); aggRes != nil {
 			winner = aggRes
 			w.Header().Set("x-gateway-race", "fallback-aggregator")
 		}
@@ -219,6 +237,14 @@ func (g *Gateway) serveRace(w http.ResponseWriter, r *http.Request, raw map[stri
 	}
 
 	w.Header().Set("x-gateway-race-winner", winner.cand.Route.ModelID)
+	if cls.IsExplicitSession {
+		if len(cands) > 0 && cands[0].IsSticky && winner.cand.Route.ID == cands[0].Route.ID {
+			w.Header().Set("x-gateway-session-sticky", "hit")
+		} else {
+			w.Header().Set("x-gateway-session-sticky", "miss")
+		}
+		_ = g.Store.SetAffinity(cls.SessionKey, winner.cand.Route.ID, winner.cand.Key.ID, 1800)
+	}
 
 	// Record audit, metrics, and token usage for the winning call.
 	rawModel := strings.TrimSpace(stringVal(raw["model"]))
@@ -252,10 +278,6 @@ func (g *Gateway) serveRace(w http.ResponseWriter, r *http.Request, raw map[stri
 	_ = g.Store.IncrementTokenUsage(token.ID, billed)
 
 	respBody := winner.body
-	stream := false
-	if s, ok := raw["stream"].(bool); ok {
-		stream = s
-	}
 	if stream {
 		respBody = swarmSynthesizeSSE(respBody, displayModel, winner.promptTok, winner.completionTok, winner.usage)
 	}
