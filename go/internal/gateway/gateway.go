@@ -669,6 +669,7 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 		explicitPin = cfg.PinnedModelID
 	}
 	var aliasTargets []string
+	var resolvedAlias *store.Alias
 	aliasByName := map[string]store.Alias{}
 	for _, a := range aliases {
 		aliasByName[a.Alias] = a
@@ -735,6 +736,7 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 		}
 		if a, ok := aliasByName[lookupModel]; ok && len(a.TargetModels) > 0 {
 			aliasTargets = a.TargetModels
+			resolvedAlias = &a
 		} else {
 			for _, rt := range enabledRoutes {
 				if rt.ModelID == requestedModel {
@@ -743,6 +745,20 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 				}
 			}
 		}
+	}
+	// Swarm alias mode: when the resolved alias is a swarm-mode alias
+	// and no bypass condition applies, fan out to proposers in parallel
+	// and aggregate. Bypass conditions (fall back to single-route):
+	//   - tools present (swarm cannot reason over tool calls)
+	//   - vision/images (proposers may not all be vision-capable)
+	//   - Anthropic format (swarm returns OpenAI-format JSON)
+	//   - pin header (explicit pin wins over swarm)
+	//   - act pool (Plan/Act is a single-route concern)
+	if resolvedAlias != nil && resolvedAlias.Mode == "swarm" &&
+		toolsLen == 0 && !cls.HasImage && format != "anthropic" &&
+		explicitPin == "" && !actPool {
+		g.serveSwarm(w, r, raw, bodyBytes, token, displayModel, cls, *resolvedAlias, enabledRoutes, keys, cfg)
+		return
 	}
 	// Vision universal: when the request contains an image, vision
 	// routes must not be excluded by the Plan/Act pool choice.

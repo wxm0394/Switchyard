@@ -67,7 +67,7 @@ func (s *SQLiteStore) ListKeys() ([]scheduler.ProviderKey, error) {
 }
 
 func (s *SQLiteStore) ListAliases() ([]Alias, error) {
-	rows, err := s.db.Query(`SELECT id, alias, target_models_json, description, created_at FROM model_aliases ORDER BY created_at`)
+	rows, err := s.db.Query(`SELECT id, alias, target_models_json, description, created_at, mode, aggregator_models_json, swarm_max_proposers FROM model_aliases ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -75,12 +75,19 @@ func (s *SQLiteStore) ListAliases() ([]Alias, error) {
 	out := []Alias{}
 	for rows.Next() {
 		var a Alias
-		var tj, desc sql.NullString
-		if err := rows.Scan(&a.ID, &a.Alias, &tj, &desc, &a.CreatedAt); err != nil {
+		var tj, desc, agg, mode sql.NullString
+		if err := rows.Scan(&a.ID, &a.Alias, &tj, &desc, &a.CreatedAt, &mode, &agg, &a.SwarmMaxProposers); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(tj.String), &a.TargetModels)
 		a.Description = desc.String
+		a.Mode = mode.String
+		if a.Mode == "" {
+			a.Mode = "single"
+		}
+		if agg.Valid && agg.String != "" {
+			_ = json.Unmarshal([]byte(agg.String), &a.AggregatorModels)
+		}
 		out = append(out, a)
 	}
 	return out, rows.Err()
@@ -88,8 +95,8 @@ func (s *SQLiteStore) ListAliases() ([]Alias, error) {
 
 func (s *SQLiteStore) GetAlias(name string) (*Alias, error) {
 	var a Alias
-	var tj, desc sql.NullString
-	err := s.db.QueryRow(`SELECT id, alias, target_models_json, description, created_at FROM model_aliases WHERE alias=?`, name).Scan(&a.ID, &a.Alias, &tj, &desc, &a.CreatedAt)
+	var tj, desc, agg, mode sql.NullString
+	err := s.db.QueryRow(`SELECT id, alias, target_models_json, description, created_at, mode, aggregator_models_json, swarm_max_proposers FROM model_aliases WHERE alias=?`, name).Scan(&a.ID, &a.Alias, &tj, &desc, &a.CreatedAt, &mode, &agg, &a.SwarmMaxProposers)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -98,6 +105,13 @@ func (s *SQLiteStore) GetAlias(name string) (*Alias, error) {
 	}
 	_ = json.Unmarshal([]byte(tj.String), &a.TargetModels)
 	a.Description = desc.String
+	a.Mode = mode.String
+	if a.Mode == "" {
+		a.Mode = "single"
+	}
+	if agg.Valid && agg.String != "" {
+		_ = json.Unmarshal([]byte(agg.String), &a.AggregatorModels)
+	}
 	return &a, nil
 }
 
@@ -318,7 +332,7 @@ func (s *SQLiteStore) UpdateCircuit(routeID, state, opens string, timeouts, five
 }
 
 func (s *SQLiteStore) AddAudit(row AuditRow) error {
-	_, err := s.db.Exec(`INSERT INTO audit_logs (request_id, timestamp, session_key, client_token_id, client_token_name, detected_task_type, is_private, selected_provider_key_id, selected_route_id, selected_model_id, failover_chain_json, estimated_tokens, billed_tokens, cost_usd, usage_source, latency_ms, status_code, validator_result, preview_prompt, requested_model) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, row.RequestID, row.Timestamp, row.SessionKey, row.ClientTokenID, row.ClientTokenName, row.DetectedTaskType, boolToInt(row.IsPrivate), row.SelectedProviderKeyID, row.SelectedRouteID, row.SelectedModelID, row.FailoverChainJSON, row.EstimatedTokens, row.BilledTokens, row.CostUSD, row.UsageSource, row.LatencyMs, row.StatusCode, row.ValidatorResult, row.PreviewPrompt, row.RequestedModel)
+	_, err := s.db.Exec(`INSERT INTO audit_logs (request_id, timestamp, session_key, client_token_id, client_token_name, detected_task_type, is_private, selected_provider_key_id, selected_route_id, selected_model_id, failover_chain_json, estimated_tokens, billed_tokens, cost_usd, usage_source, latency_ms, status_code, validator_result, preview_prompt, requested_model, swarm_group_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, row.RequestID, row.Timestamp, row.SessionKey, row.ClientTokenID, row.ClientTokenName, row.DetectedTaskType, boolToInt(row.IsPrivate), row.SelectedProviderKeyID, row.SelectedRouteID, row.SelectedModelID, row.FailoverChainJSON, row.EstimatedTokens, row.BilledTokens, row.CostUSD, row.UsageSource, row.LatencyMs, row.StatusCode, row.ValidatorResult, row.PreviewPrompt, row.RequestedModel, nullString(row.SwarmGroupID))
 	if err != nil {
 		return err
 	}
@@ -327,7 +341,7 @@ func (s *SQLiteStore) AddAudit(row AuditRow) error {
 }
 
 func (s *SQLiteStore) ListAudit(limit, offset int) ([]AuditRow, error) {
-	rows, err := s.db.Query(`SELECT request_id, timestamp, session_key, client_token_id, client_token_name, detected_task_type, is_private, selected_provider_key_id, selected_route_id, selected_model_id, failover_chain_json, estimated_tokens, billed_tokens, usage_source, latency_ms, status_code, validator_result, preview_prompt, requested_model FROM audit_logs ORDER BY timestamp DESC, rowid DESC LIMIT ? OFFSET ?`, limit, offset)
+	rows, err := s.db.Query(`SELECT request_id, timestamp, session_key, client_token_id, client_token_name, detected_task_type, is_private, selected_provider_key_id, selected_route_id, selected_model_id, failover_chain_json, estimated_tokens, billed_tokens, usage_source, latency_ms, status_code, validator_result, preview_prompt, requested_model, swarm_group_id FROM audit_logs ORDER BY timestamp DESC, rowid DESC LIMIT ? OFFSET ?`, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -336,12 +350,13 @@ func (s *SQLiteStore) ListAudit(limit, offset int) ([]AuditRow, error) {
 	for rows.Next() {
 		var r AuditRow
 		var priv int
-		var req sql.NullString
-		if err := rows.Scan(&r.RequestID, &r.Timestamp, &r.SessionKey, &r.ClientTokenID, &r.ClientTokenName, &r.DetectedTaskType, &priv, &r.SelectedProviderKeyID, &r.SelectedRouteID, &r.SelectedModelID, &r.FailoverChainJSON, &r.EstimatedTokens, &r.BilledTokens, &r.UsageSource, &r.LatencyMs, &r.StatusCode, &r.ValidatorResult, &r.PreviewPrompt, &req); err != nil {
+		var req, sgid sql.NullString
+		if err := rows.Scan(&r.RequestID, &r.Timestamp, &r.SessionKey, &r.ClientTokenID, &r.ClientTokenName, &r.DetectedTaskType, &priv, &r.SelectedProviderKeyID, &r.SelectedRouteID, &r.SelectedModelID, &r.FailoverChainJSON, &r.EstimatedTokens, &r.BilledTokens, &r.UsageSource, &r.LatencyMs, &r.StatusCode, &r.ValidatorResult, &r.PreviewPrompt, &req, &sgid); err != nil {
 			return nil, err
 		}
 		r.IsPrivate = intToBool(priv)
 		r.RequestedModel = req.String
+		r.SwarmGroupID = sgid.String
 		out = append(out, r)
 	}
 	return out, rows.Err()
@@ -378,10 +393,19 @@ func (s *SQLiteStore) DeleteToken(id string) error {
 }
 func (s *SQLiteStore) UpsertAlias(a Alias) error {
 	tj, _ := json.Marshal(a.TargetModels)
-	_, err := s.db.Exec(`INSERT INTO model_aliases (id, alias, target_models_json, description, created_at) VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET alias=excluded.alias, target_models_json=excluded.target_models_json, description=excluded.description`, a.ID, a.Alias, string(tj), a.Description, time.Now().Format(time.RFC3339))
+	agg, _ := json.Marshal(a.AggregatorModels)
+	mode := a.Mode
+	if mode == "" {
+		mode = "single"
+	}
+	maxProposers := a.SwarmMaxProposers
+	if maxProposers <= 0 {
+		maxProposers = 5
+	}
+	_, err := s.db.Exec(`INSERT INTO model_aliases (id, alias, target_models_json, description, created_at, mode, aggregator_models_json, swarm_max_proposers) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET alias=excluded.alias, target_models_json=excluded.target_models_json, description=excluded.description, mode=excluded.mode, aggregator_models_json=excluded.aggregator_models_json, swarm_max_proposers=excluded.swarm_max_proposers`, a.ID, a.Alias, string(tj), a.Description, time.Now().Format(time.RFC3339), mode, string(agg), maxProposers)
 	if err != nil {
 		// Alias unique constraint on alias name: fall back to update by alias.
-		_, err = s.db.Exec(`UPDATE model_aliases SET target_models_json=?, description=? WHERE alias=?`, string(tj), a.Description, a.Alias)
+		_, err = s.db.Exec(`UPDATE model_aliases SET target_models_json=?, description=?, mode=?, aggregator_models_json=?, swarm_max_proposers=? WHERE alias=?`, string(tj), a.Description, mode, string(agg), maxProposers, a.Alias)
 	}
 	return err
 }
