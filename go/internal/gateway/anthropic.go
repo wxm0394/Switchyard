@@ -61,6 +61,8 @@ type anthropicContentBlock struct {
 	ToolUseID string          `json:"tool_use_id,omitempty"`
 	Content   json.RawMessage `json:"content,omitempty"`
 	IsError   *bool           `json:"is_error,omitempty"`
+	// prompt caching passthrough
+	CacheControl map[string]interface{} `json:"cache_control,omitempty"`
 }
 
 type anthropicMessage struct {
@@ -69,9 +71,10 @@ type anthropicMessage struct {
 }
 
 type anthropicTool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description,omitempty"`
+	InputSchema  json.RawMessage        `json:"input_schema,omitempty"`
+	CacheControl map[string]interface{} `json:"cache_control,omitempty"`
 }
 
 type anthropicToolChoice struct {
@@ -237,25 +240,59 @@ func anthropicModelToAlias(model string) string {
 	return model
 }
 
-// anthropicSystemText flattens the system prompt (string, or a list
-// of text blocks) to plain text. Returns "" when absent.
-func anthropicSystemText(raw json.RawMessage) string {
+// anthropicSystemContent converts the Anthropic system prompt into an
+// OpenAI system message content value:
+//   - If any system text block carries cache_control, preserves structured
+//     content parts with cache_control so OpenAI-compatible caching upstreams
+//     (e.g. OpenRouter / Anthropic proxies) can activate prompt caching.
+//   - Otherwise flattens to a plain string for maximum upstream compatibility.
+// Returns nil when absent or empty.
+func anthropicSystemContent(raw json.RawMessage) interface{} {
 	if len(raw) == 0 {
-		return ""
+		return nil
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
+		if s == "" {
+			return nil
+		}
 		return s
 	}
 	var blocks []anthropicContentBlock
 	if err := json.Unmarshal(raw, &blocks); err != nil {
-		return ""
+		return nil
+	}
+	hasCacheControl := false
+	for _, b := range blocks {
+		if b.Type == "text" && b.Text != "" && len(b.CacheControl) > 0 {
+			hasCacheControl = true
+			break
+		}
+	}
+	if hasCacheControl {
+		parts := []interface{}{}
+		for _, b := range blocks {
+			if b.Type == "text" && b.Text != "" {
+				part := map[string]interface{}{"type": "text", "text": b.Text}
+				if len(b.CacheControl) > 0 {
+					part["cache_control"] = b.CacheControl
+				}
+				parts = append(parts, part)
+			}
+		}
+		if len(parts) == 0 {
+			return nil
+		}
+		return parts
 	}
 	parts := []string{}
 	for _, b := range blocks {
 		if b.Type == "text" && b.Text != "" {
 			parts = append(parts, b.Text)
 		}
+	}
+	if len(parts) == 0 {
+		return nil
 	}
 	return strings.Join(parts, "\n")
 }
@@ -374,7 +411,11 @@ func translateAnthropicMessages(in []anthropicMessage) []interface{} {
 			for _, b := range blocks {
 				switch b.Type {
 				case "text":
-					parts = append(parts, map[string]interface{}{"type": "text", "text": b.Text})
+					part := map[string]interface{}{"type": "text", "text": b.Text}
+					if len(b.CacheControl) > 0 {
+						part["cache_control"] = b.CacheControl
+					}
+					parts = append(parts, part)
 				case "image":
 					if b.Source != nil {
 						url := ""
@@ -424,14 +465,18 @@ func translateAnthropicTools(in []anthropicTool) []interface{} {
 		if _, ok := params["type"]; !ok {
 			params["type"] = "object"
 		}
-		out = append(out, map[string]interface{}{
+		toolObj := map[string]interface{}{
 			"type": "function",
 			"function": map[string]interface{}{
 				"name":        t.Name,
 				"description": t.Description,
 				"parameters":  params,
 			},
-		})
+		}
+		if len(t.CacheControl) > 0 {
+			toolObj["cache_control"] = t.CacheControl
+		}
+		out = append(out, toolObj)
 	}
 	return out
 }
@@ -503,7 +548,7 @@ func translateAnthropicRequest(req *anthropicRequest) (map[string]interface{}, [
 		"max_tokens": maxTokens,
 		"stream":     req.Stream,
 	}
-	if sys := anthropicSystemText(req.System); sys != "" {
+	if sys := anthropicSystemContent(req.System); sys != nil {
 		all := []interface{}{map[string]interface{}{"role": "system", "content": sys}}
 		all = append(all, msgs...)
 		raw["messages"] = all
@@ -542,8 +587,10 @@ type openAIChatResponse struct {
 	ID      string `json:"id"`
 	Choices []struct {
 		Message struct {
-			Content   string `json:"content"`
-			ToolCalls []struct {
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
+			ToolCalls        []struct {
 				ID       string `json:"id"`
 				Function struct {
 					Name      string `json:"name"`
@@ -554,18 +601,23 @@ type openAIChatResponse struct {
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		TotalTokens         int `json:"total_tokens"`
+		PromptTokensDetails *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 }
 
 type openAIStreamChunk struct {
 	Choices []struct {
 		Delta struct {
-			Content   string `json:"content"`
-			Role      string `json:"role"`
-			ToolCalls []struct {
+			Content          string `json:"content"`
+			ReasoningContent string `json:"reasoning_content"`
+			Reasoning        string `json:"reasoning"`
+			Role             string `json:"role"`
+			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
 				Function struct {
@@ -577,9 +629,12 @@ type openAIStreamChunk struct {
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
 	Usage *struct {
-		PromptTokens     int `json:"prompt_tokens"`
-		CompletionTokens int `json:"completion_tokens"`
-		TotalTokens      int `json:"total_tokens"`
+		PromptTokens        int `json:"prompt_tokens"`
+		CompletionTokens    int `json:"completion_tokens"`
+		TotalTokens         int `json:"total_tokens"`
+		PromptTokensDetails *struct {
+			CachedTokens int `json:"cached_tokens"`
+		} `json:"prompt_tokens_details"`
 	} `json:"usage"`
 }
 
@@ -621,6 +676,13 @@ func translateAnthropicResponse(respBody []byte, displayModel string, estPromptT
 	}
 	ch := resp.Choices[0]
 	content := []interface{}{}
+	reasoning := ch.Message.ReasoningContent
+	if reasoning == "" {
+		reasoning = ch.Message.Reasoning
+	}
+	if strings.TrimSpace(reasoning) != "" {
+		content = append(content, map[string]interface{}{"type": "thinking", "thinking": reasoning})
+	}
 	if strings.TrimSpace(ch.Message.Content) != "" {
 		content = append(content, map[string]interface{}{"type": "text", "text": ch.Message.Content})
 	}
@@ -643,12 +705,22 @@ func translateAnthropicResponse(respBody []byte, displayModel string, estPromptT
 			"input": input,
 		})
 	}
-	inTok, outTok := estPromptTokens, 0
+	inTok, outTok, cacheReadTok := estPromptTokens, 0, 0
 	if resp.Usage != nil {
 		if resp.Usage.PromptTokens > 0 {
 			inTok = resp.Usage.PromptTokens
 		}
 		outTok = resp.Usage.CompletionTokens
+		if resp.Usage.PromptTokensDetails != nil && resp.Usage.PromptTokensDetails.CachedTokens > 0 {
+			cacheReadTok = resp.Usage.PromptTokensDetails.CachedTokens
+		}
+	}
+	usageObj := map[string]interface{}{
+		"input_tokens":  inTok,
+		"output_tokens": outTok,
+	}
+	if cacheReadTok > 0 {
+		usageObj["cache_read_input_tokens"] = cacheReadTok
 	}
 	out := map[string]interface{}{
 		"id":            newAnthropicMessageID(),
@@ -658,10 +730,7 @@ func translateAnthropicResponse(respBody []byte, displayModel string, estPromptT
 		"content":       content,
 		"stop_reason":   anthropicStopReason(ch.FinishReason, len(ch.Message.ToolCalls) > 0),
 		"stop_sequence": nil,
-		"usage": map[string]interface{}{
-			"input_tokens":  inTok,
-			"output_tokens": outTok,
-		},
+		"usage":         usageObj,
 	}
 	return json.Marshal(out)
 }
@@ -691,18 +760,21 @@ type anthropicStreamTranslator struct {
 	displayModel string
 	msgID        string
 	nextBlock    int
+	thinkingIdx  int
 	textIdx      int
 	toolIdx      map[int]int
 	finishReason string
 	hasToolCalls bool
 	inTok        int
 	outTok       int
+	cacheReadTok int
 }
 
 func newAnthropicStreamTranslator(displayModel string, estPromptTokens int) *anthropicStreamTranslator {
 	return &anthropicStreamTranslator{
 		displayModel: displayModel,
 		msgID:        newAnthropicMessageID(),
+		thinkingIdx:  -1,
 		textIdx:      -1,
 		toolIdx:      map[int]int{},
 		inTok:        estPromptTokens,
@@ -728,6 +800,16 @@ func (t *anthropicStreamTranslator) Start() []byte {
 		},
 	})
 	return []byte(sb.String())
+}
+
+func (t *anthropicStreamTranslator) closeThinking(sb *strings.Builder) {
+	if t.thinkingIdx >= 0 {
+		writeAnthropicEvent(sb, "content_block_stop", map[string]interface{}{
+			"type":  "content_block_stop",
+			"index": t.thinkingIdx,
+		})
+		t.thinkingIdx = -1
+	}
 }
 
 func (t *anthropicStreamTranslator) closeText(sb *strings.Builder) {
@@ -768,6 +850,9 @@ func (t *anthropicStreamTranslator) FeedLine(line string) []byte {
 			t.inTok = chunk.Usage.PromptTokens
 		}
 		t.outTok = chunk.Usage.CompletionTokens
+		if chunk.Usage.PromptTokensDetails != nil && chunk.Usage.PromptTokensDetails.CachedTokens > 0 {
+			t.cacheReadTok = chunk.Usage.PromptTokensDetails.CachedTokens
+		}
 	}
 	var sb strings.Builder
 	for _, ch := range chunk.Choices {
@@ -775,8 +860,37 @@ func (t *anthropicStreamTranslator) FeedLine(line string) []byte {
 			t.finishReason = ch.FinishReason
 		}
 		d := ch.Delta
+		thinking := d.ReasoningContent
+		if thinking == "" {
+			thinking = d.Reasoning
+		}
+		if thinking != "" {
+			if t.thinkingIdx < 0 {
+				t.closeText(&sb)
+				t.closeTools(&sb)
+				writeAnthropicEvent(&sb, "content_block_start", map[string]interface{}{
+					"type":  "content_block_start",
+					"index": t.nextBlock,
+					"content_block": map[string]interface{}{
+						"type":     "thinking",
+						"thinking": "",
+					},
+				})
+				t.thinkingIdx = t.nextBlock
+				t.nextBlock++
+			}
+			writeAnthropicEvent(&sb, "content_block_delta", map[string]interface{}{
+				"type":  "content_block_delta",
+				"index": t.thinkingIdx,
+				"delta": map[string]interface{}{
+					"type":     "thinking_delta",
+					"thinking": thinking,
+				},
+			})
+		}
 		if d.Content != "" {
 			if t.textIdx < 0 {
+				t.closeThinking(&sb)
 				t.closeTools(&sb)
 				writeAnthropicEvent(&sb, "content_block_start", map[string]interface{}{
 					"type":  "content_block_start",
@@ -805,6 +919,7 @@ func (t *anthropicStreamTranslator) FeedLine(line string) []byte {
 				if tc.ID == "" {
 					continue
 				}
+				t.closeThinking(&sb)
 				t.closeText(&sb)
 				writeAnthropicEvent(&sb, "content_block_start", map[string]interface{}{
 					"type":  "content_block_start",
@@ -840,18 +955,23 @@ func (t *anthropicStreamTranslator) FeedLine(line string) []byte {
 
 func (t *anthropicStreamTranslator) Finish() []byte {
 	var sb strings.Builder
+	t.closeThinking(&sb)
 	t.closeText(&sb)
 	t.closeTools(&sb)
+	usageObj := map[string]interface{}{
+		"input_tokens":  t.inTok,
+		"output_tokens": t.outTok,
+	}
+	if t.cacheReadTok > 0 {
+		usageObj["cache_read_input_tokens"] = t.cacheReadTok
+	}
 	writeAnthropicEvent(&sb, "message_delta", map[string]interface{}{
 		"type": "message_delta",
 		"delta": map[string]interface{}{
 			"stop_reason":   anthropicStopReason(t.finishReason, t.hasToolCalls),
 			"stop_sequence": nil,
 		},
-		"usage": map[string]interface{}{
-			"input_tokens":  t.inTok,
-			"output_tokens": t.outTok,
-		},
+		"usage": usageObj,
 	})
 	writeAnthropicEvent(&sb, "message_stop", map[string]interface{}{
 		"type": "message_stop",
