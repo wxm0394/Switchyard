@@ -75,10 +75,12 @@ CREATE TABLE IF NOT EXISTS audit_logs (
   estimated_tokens INTEGER NOT NULL DEFAULT 0, billed_tokens INTEGER NOT NULL DEFAULT 0,
   cost_usd REAL, usage_source TEXT NOT NULL DEFAULT 'upstream', latency_ms INTEGER NOT NULL DEFAULT 0,
   ttft_ms INTEGER, status_code INTEGER NOT NULL, validator_result TEXT NOT NULL DEFAULT 'pass',
-  preview_prompt TEXT NOT NULL DEFAULT '', requested_model TEXT);
+  preview_prompt TEXT NOT NULL DEFAULT '', requested_model TEXT, swarm_group_id TEXT);
 CREATE TABLE IF NOT EXISTS model_aliases (
   id TEXT PRIMARY KEY, alias TEXT NOT NULL UNIQUE, target_models_json TEXT NOT NULL,
-  description TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+  description TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  mode TEXT NOT NULL DEFAULT 'single', aggregator_models_json TEXT,
+  swarm_max_proposers INTEGER NOT NULL DEFAULT 5);
 `
 
 const migrations = `
@@ -91,14 +93,21 @@ ALTER TABLE model_routes ADD COLUMN private_only INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE scheduler_config ADD COLUMN privacy_mode TEXT NOT NULL DEFAULT 'high';
 ALTER TABLE audit_logs ADD COLUMN requested_model TEXT;
 ALTER TABLE audit_logs ADD COLUMN cost_usd REAL;
+ALTER TABLE audit_logs ADD COLUMN swarm_group_id TEXT;
+ALTER TABLE model_aliases ADD COLUMN mode TEXT NOT NULL DEFAULT 'single';
+ALTER TABLE model_aliases ADD COLUMN aggregator_models_json TEXT;
+ALTER TABLE model_aliases ADD COLUMN swarm_max_proposers INTEGER NOT NULL DEFAULT 5;
 `
 
 type Alias struct {
-	ID            string
-	Alias         string
-	TargetModels  []string
-	Description   string
-	CreatedAt     string
+	ID                string
+	Alias             string
+	TargetModels      []string
+	Description       string
+	CreatedAt         string
+	Mode              string
+	AggregatorModels  []string
+	SwarmMaxProposers int
 }
 
 // KaggleState mirrors the kaggle_refresh_state table (Node db.ts).
@@ -147,6 +156,9 @@ type AuditRow struct {
 	ValidatorResult string
 	PreviewPrompt   string
 	RequestedModel  string
+	// SwarmGroupID links audit rows that belong to one swarm request
+	// (proposers + aggregator). Empty string is stored as NULL.
+	SwarmGroupID string
 }
 
 // Store is the gateway's data access interface. MemStore implements

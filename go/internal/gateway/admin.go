@@ -160,7 +160,7 @@ func (g *Gateway) handleOverview(w http.ResponseWriter, r *http.Request) {
 			}
 			targetDetails = append(targetDetails, map[string]interface{}{"modelId": tm, "upstreamModel": found.UpstreamModel, "privateOnly": found.PrivateOnly, "exists": true, "routeId": found.ID, "effectiveState": eff, "verificationStatus": ver, "reliabilityScore": found.ReliabilityScore, "successCount": metrics.SuccessCount, "failureCount": metrics.FailureCount, "latencyP50": metrics.LatencyP50, "latencyP95": metrics.LatencyP95, "providerName": k.Name, "keyMask": k.KeyMask, "keyState": k.KeyState, "dailyTokenLimit": quota.DailyTokenLimit, "billedTokensToday": quota.BilledTokensToday, "quotaRemaining": quotaRemaining, "quotaExhausted": quotaExhausted, "schedulerScore": score, "schedulerBreakdown": bd})
 		}
-		aliasOut = append(aliasOut, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt, "poolStatus": ev.PoolStatus, "missingTargets": ev.Missing, "failedTargets": ev.Failed, "verifiedTargets": ev.Verified, "untestedTargets": ev.Untested, "isActive": len(ev.Verified)+len(ev.Untested) > 0, "callableCount": len(ev.Verified) + len(ev.Untested), "targetDetails": targetDetails, "nextTarget": nil, "nextTargetUpstreamModel": nil})
+		aliasOut = append(aliasOut, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt, "poolStatus": ev.PoolStatus, "missingTargets": ev.Missing, "failedTargets": ev.Failed, "verifiedTargets": ev.Verified, "untestedTargets": ev.Untested, "isActive": len(ev.Verified)+len(ev.Untested) > 0, "callableCount": len(ev.Verified) + len(ev.Untested), "targetDetails": targetDetails, "nextTarget": nil, "nextTargetUpstreamModel": nil, "mode": a.Mode, "aggregatorModels": a.AggregatorModels, "swarmMaxProposers": a.SwarmMaxProposers})
 	}
 	routesOut := []interface{}{}
 	for _, rt := range routes {
@@ -675,7 +675,7 @@ func (g *Gateway) handleAliases(w http.ResponseWriter, r *http.Request) {
 		out := []interface{}{}
 		for _, a := range aliases {
 			ev := g.evaluatePool(a.TargetModels, routes, keyMap)
-			out = append(out, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt, "poolStatus": ev.PoolStatus, "missingTargets": ev.Missing, "failedTargets": ev.Failed, "verifiedTargets": ev.Verified, "untestedTargets": ev.Untested})
+			out = append(out, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt, "poolStatus": ev.PoolStatus, "missingTargets": ev.Missing, "failedTargets": ev.Failed, "verifiedTargets": ev.Verified, "untestedTargets": ev.Untested, "mode": a.Mode, "aggregatorModels": a.AggregatorModels, "swarmMaxProposers": a.SwarmMaxProposers})
 		}
 		writeJSON(w, 200, out)
 	case http.MethodPost:
@@ -700,9 +700,33 @@ func (g *Gateway) handleAliases(w http.ResponseWriter, r *http.Request) {
 		if id == "" {
 			id = "alias-" + newRequestID()
 		}
-		a := store.Alias{ID: id, Alias: strings.TrimSpace(alias), TargetModels: targets, Description: stringVal(body["description"]), CreatedAt: time.Now().Format(time.RFC3339)}
+		mode := stringVal(body["mode"])
+		if mode == "" {
+			mode = "single"
+		}
+		if mode != "single" && mode != "swarm" {
+			writeJSON(w, 400, map[string]interface{}{"error": "mode 只能是 single 或 swarm"})
+			return
+		}
+		var aggregators []string
+		if am, ok := body["aggregatorModels"].([]interface{}); ok {
+			for _, t := range am {
+				if s, ok := t.(string); ok && strings.TrimSpace(s) != "" {
+					aggregators = append(aggregators, strings.TrimSpace(s))
+				}
+			}
+		}
+		if mode == "swarm" && len(aggregators) == 0 {
+			writeJSON(w, 400, map[string]interface{}{"error": "mode=swarm 时 aggregatorModels 必须非空"})
+			return
+		}
+		maxProposers := 5
+		if v, ok := body["swarmMaxProposers"].(float64); ok {
+			maxProposers = int(v)
+		}
+		a := store.Alias{ID: id, Alias: strings.TrimSpace(alias), TargetModels: targets, Description: stringVal(body["description"]), CreatedAt: time.Now().Format(time.RFC3339), Mode: mode, AggregatorModels: aggregators, SwarmMaxProposers: maxProposers}
 		_ = g.Store.UpsertAlias(a)
-		writeJSON(w, 200, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt})
+		writeJSON(w, 200, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt, "mode": a.Mode, "aggregatorModels": a.AggregatorModels, "swarmMaxProposers": a.SwarmMaxProposers})
 	default:
 		writeJSON(w, 405, map[string]interface{}{"error": "method not allowed"})
 	}
@@ -747,8 +771,31 @@ func (g *Gateway) handleAliasByID(w http.ResponseWriter, r *http.Request) {
 			}
 			found.TargetModels = targets
 		}
+		if v, ok := body["mode"].(string); ok {
+			if v != "single" && v != "swarm" {
+				writeJSON(w, 400, map[string]interface{}{"error": "mode 只能是 single 或 swarm"})
+				return
+			}
+			found.Mode = v
+		}
+		if am, ok := body["aggregatorModels"].([]interface{}); ok {
+			aggregators := []string{}
+			for _, t := range am {
+				if s, ok := t.(string); ok && strings.TrimSpace(s) != "" {
+					aggregators = append(aggregators, strings.TrimSpace(s))
+				}
+			}
+			found.AggregatorModels = aggregators
+		}
+		if v, ok := body["swarmMaxProposers"].(float64); ok {
+			found.SwarmMaxProposers = int(v)
+		}
+		if found.Mode == "swarm" && len(found.AggregatorModels) == 0 {
+			writeJSON(w, 400, map[string]interface{}{"error": "mode=swarm 时 aggregatorModels 必须非空"})
+			return
+		}
 		_ = g.Store.UpsertAlias(*found)
-		writeJSON(w, 200, map[string]interface{}{"id": found.ID, "alias": found.Alias, "targetModels": found.TargetModels, "description": found.Description, "createdAt": found.CreatedAt})
+		writeJSON(w, 200, map[string]interface{}{"id": found.ID, "alias": found.Alias, "targetModels": found.TargetModels, "description": found.Description, "createdAt": found.CreatedAt, "mode": found.Mode, "aggregatorModels": found.AggregatorModels, "swarmMaxProposers": found.SwarmMaxProposers})
 	case http.MethodDelete:
 		aliases, _ := g.Store.ListAliases()
 		ok := false
