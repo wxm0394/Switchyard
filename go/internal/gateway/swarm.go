@@ -248,6 +248,7 @@ func (g *Gateway) swarmCallOne(ctx context.Context, cand scheduler.Candidate, re
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+key)
+	g.keyPacer().RecordDispatch(cand.Key.ID, cand.Key.RPMLimit, time.Now())
 	client := &http.Client{}
 	resp, err := client.Do(req)
 	if err == nil && resp != nil {
@@ -468,6 +469,7 @@ func (g *Gateway) serveSwarm(w http.ResponseWriter, r *http.Request, raw map[str
 		maxProposers = 5
 	}
 	proposerCands, _ := g.selectCandidates(cls, "", alias.TargetModels, enabledRoutes, keys, cfg)
+	proposerCands = g.filterUnpacedCandidates(proposerCands, time.Now())
 	proposerCands = dedupCandidatesByKey(proposerCands, maxProposers)
 
 	var validProposals []swarmSubCall
@@ -671,6 +673,7 @@ func (g *Gateway) finalizeSwarm(w http.ResponseWriter, r *http.Request, raw map[
 		_ = g.Store.RecordSuccess(sc.cand.Route.ID, sc.cand.Key.ID, billed, 0, sc.latencyMs)
 		g.observe(sc.cand, scheduler.SizeClassOf(cls.EstimatedTokens), "ok", time.Duration(sc.latencyMs)*time.Millisecond, false)
 		_ = g.Store.ResetKey429(sc.cand.Key.ID)
+		g.keyPacer().RecordSuccess(sc.cand.Key.ID)
 	}
 
 	// Increment the client token's usage once with the summed billed total.

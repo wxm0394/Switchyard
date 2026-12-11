@@ -49,6 +49,7 @@ type Gateway struct {
 	mu           sync.Mutex
 	rateWin      map[string]*rateWindow
 	halfOpen     map[string]time.Time
+	pacer        *KeyPacer
 	catalogMu          sync.RWMutex
 	catalogState       *CatalogWatchState
 	forecastMu         sync.RWMutex
@@ -63,7 +64,7 @@ type rateWindow struct {
 }
 
 func New(s store.Store, cfg Config) *Gateway {
-	return &Gateway{Store: s, Cfg: cfg, Rotator: scheduler.NewRotator(), rateWin: map[string]*rateWindow{}, halfOpen: map[string]time.Time{}}
+	return &Gateway{Store: s, Cfg: cfg, Rotator: scheduler.NewRotator(), rateWin: map[string]*rateWindow{}, halfOpen: map[string]time.Time{}, pacer: NewKeyPacer()}
 }
 
 func (g *Gateway) decrypt(enc string) (string, error) {
@@ -869,6 +870,22 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 	var chain []string
 	var lastStatus int
 	for _, cand := range ordered {
+		// Per-key active pacing: prefer unpaced candidates (already ordered
+		// first by selectCandidates). If we reach a paced key, wait briefly
+		// when wait <= pacerMaxSingleWait, else skip to avoid blocking.
+		if wait, reason := g.keyPacer().Check(cand.Key.ID, cand.Key.RPMLimit, time.Now()); wait > 0 {
+			if wait > pacerMaxSingleWait {
+				chain = append(chain, fmt.Sprintf("%s (paced:%s)", cand.Route.ModelID, reason))
+				continue
+			}
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-r.Context().Done():
+				timer.Stop()
+				return
+			}
+		}
 		// Half-open probe lock: only one trial at a time.
 		if cand.Route.CircuitState == "half_open" {
 			if !g.acquireHalfOpen(cand.Route.ID) {
@@ -876,6 +893,7 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 			}
 			defer g.releaseHalfOpen(cand.Route.ID)
 		}
+		g.keyPacer().RecordDispatch(cand.Key.ID, cand.Key.RPMLimit, time.Now())
 		tier := upstream.TimeoutTierFor(cand.Route.ID, cand.Route.Name, cand.Route.ModelID, cand.Route.UpstreamModel, cand.Route.BaseURL, cand.Route.TaskRole, stream)
 		attemptStart := time.Now()
 		status, respBody, usage, upstreamErr := g.callUpstream(cand, bodyBytes, raw, stream, tier.TimeoutMs)
@@ -978,6 +996,7 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 		_ = g.Store.RecordSuccess(cand.Route.ID, cand.Key.ID, billed, 0, latency)
 		g.observe(cand, sizeClass, bridge.CategoryOK, attemptDur, stream)
 		_ = g.Store.ResetKey429(cand.Key.ID)
+		g.keyPacer().RecordSuccess(cand.Key.ID)
 		if cls.IsExplicitSession {
 			_ = g.Store.SetAffinity(cls.SessionKey, cand.Route.ID, cand.Key.ID, 1800)
 		}
@@ -1119,6 +1138,30 @@ func (g *Gateway) selectCandidates(cls scheduler.Classification, explicitPin str
 			}
 		}
 	}
+	// Deprioritize currently paced keys behind unpaced healthy keys while
+	// preserving relative score order inside each group.
+	if len(out) > 1 {
+		now := time.Now()
+		pacer := g.keyPacer()
+		unpaced := make([]scheduler.Candidate, 0, len(out))
+		paced := make([]scheduler.Candidate, 0)
+		for _, c := range out {
+			if wait, _ := pacer.Check(c.Key.ID, c.Key.RPMLimit, now); wait > 0 {
+				paced = append(paced, c)
+			} else {
+				unpaced = append(unpaced, c)
+			}
+		}
+		if len(unpaced) > 0 && len(paced) > 0 {
+			if affinityPinned {
+				// If the sticky route was pushed into paced, allow rotation on unpaced routes.
+				if wait, _ := pacer.Check(out[0].Key.ID, out[0].Key.RPMLimit, now); wait > 0 {
+					affinityPinned = false
+				}
+			}
+			out = append(unpaced, paced...)
+		}
+	}
 	return out, affinityPinned
 }
 
@@ -1140,6 +1183,7 @@ func (g *Gateway) applyFailure(cand scheduler.Candidate, uerr *upstream.Error, s
 		_ = g.Store.RecordFailure(cand.Route.ID, cand.Key.ID, string(uerr.Category), uerr.Message, latency, false)
 		return
 	case upstream.CategoryRateLimited:
+		g.keyPacer().RecordRateLimit(cand.Key.ID, time.Now())
 		if uerr.IsDailyQuota {
 			tomorrow := time.Now().UTC().Truncate(24 * time.Hour).Add(24 * time.Hour)
 			_ = g.Store.UpdateKeyState(cand.Key.ID, "exhausted", tomorrow.Format(time.RFC3339), false)
