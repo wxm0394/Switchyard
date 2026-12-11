@@ -230,7 +230,7 @@ func (g *Gateway) serveSwarm(w http.ResponseWriter, r *http.Request, raw map[str
 		proposerCands = proposerCands[:maxProposers]
 	}
 	if len(proposerCands) == 0 {
-		g.chatError(w, "openai", 503, "没有可用或健康的候选模型。当前任务需求: ["+cls.TaskType+"], 私密需求: [false], 需要图片支持: [false]。请在控制台添加对应可用模型或检查 API Key 状态。", "no_healthy_route", "no_route_available")
+		g.chatError(w, "openai", 503, fmt.Sprintf("没有可用或健康的候选模型。当前任务需求: [%s], 私密需求: [%v], 需要图片支持: [%s]。请在控制台添加对应可用模型或检查 API Key 状态。", cls.TaskType, cls.IsPrivate, swarmImgLabel(cls)), "no_healthy_route", "no_route_available")
 		return
 	}
 
@@ -271,7 +271,7 @@ func (g *Gateway) serveSwarm(w http.ResponseWriter, r *http.Request, raw map[str
 				body:      respBody,
 				usage:     usage,
 				latencyMs: latencyMs,
-				role:      fmt.Sprintf("swarm:proposer:%s", c.Route.ModelID),
+				role:      fmt.Sprintf("swarm:proposer:%s (200)", c.Route.ModelID),
 			}
 			if upstreamErr != nil {
 				// Record failure metric, do not audit.
@@ -295,6 +295,7 @@ func (g *Gateway) serveSwarm(w http.ResponseWriter, r *http.Request, raw map[str
 			// Valid proposal.
 			sc.valid = true
 			sc.promptTok, sc.completionTok, sc.usage = swarmUsageFromBody(respBody)
+			sc.role = fmt.Sprintf("swarm:proposer:%s (200)", c.Route.ModelID)
 			_ = content // content is used later in aggregation
 			resultCh <- proposalResult{idx: idx, subCall: sc}
 		}(i, cand)
@@ -327,7 +328,7 @@ collectProposals:
 	// ---- Degradation ladder ----
 	if len(validProposals) == 0 {
 		// c. No valid proposals -> 503.
-		g.chatError(w, "openai", 503, "没有可用或健康的候选模型。当前任务需求: ["+cls.TaskType+"], 私密需求: [false], 需要图片支持: [false]。请在控制台添加对应可用模型或检查 API Key 状态。", "no_healthy_route", "no_route_available")
+		g.chatError(w, "openai", 503, fmt.Sprintf("没有可用或健康的候选模型。当前任务需求: [%s], 私密需求: [%v], 需要图片支持: [%s]。请在控制台添加对应可用模型或检查 API Key 状态。", cls.TaskType, cls.IsPrivate, swarmImgLabel(cls)), "no_healthy_route", "no_route_available")
 		return
 	}
 
@@ -363,6 +364,11 @@ collectProposals:
 
 	var aggregatorResult *swarmSubCall
 	for _, modelID := range alias.AggregatorModels {
+		// Enforce the total 120s deadline: once exceeded, stop trying
+		// further aggregators and degrade back to the proposals.
+		if time.Since(start) >= swarmTotalDeadline {
+			break
+		}
 		ac, ok := aggregatorByModel[modelID]
 		if !ok {
 			continue
@@ -470,12 +476,13 @@ func (g *Gateway) finalizeSwarm(w http.ResponseWriter, r *http.Request, raw map[
 				costUSD = &v
 			}
 		}
+		chainJSON, _ := json.Marshal([]string{sc.role})
 		_ = g.Store.AddAudit(store.AuditRow{
 			RequestID: newRequestID(), Timestamp: time.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00"),
 			SessionKey: cls.SessionKey, ClientTokenID: token.ID, ClientTokenName: token.Name,
 			DetectedTaskType: cls.TaskType, IsPrivate: cls.IsPrivate,
 			SelectedProviderKeyID: sc.cand.Key.ID, SelectedRouteID: sc.cand.Route.ID, SelectedModelID: sc.cand.Route.ModelID,
-			FailoverChainJSON: sc.role, EstimatedTokens: cls.EstimatedTokens, BilledTokens: sc.usage, CostUSD: costUSD,
+			FailoverChainJSON: string(chainJSON), EstimatedTokens: cls.EstimatedTokens, BilledTokens: sc.usage, CostUSD: costUSD,
 			UsageSource: "upstream", LatencyMs: sc.latencyMs, StatusCode: 200, ValidatorResult: "pass",
 			PreviewPrompt: previewPrompt(msgs), RequestedModel: rawModel, SwarmGroupID: groupID,
 		})
@@ -488,8 +495,27 @@ func (g *Gateway) finalizeSwarm(w http.ResponseWriter, r *http.Request, raw map[
 	// Increment the client token's usage once with the summed billed total.
 	_ = g.Store.IncrementTokenUsage(token.ID, totalBilled)
 
-	// Write the final response. Swarm always returns non-streaming.
-	g.chatSuccess(w, "openai", respBody, false, displayModel, cls.EstimatedTokens)
+	// Write the final response. When the client requested streaming
+	// (raw["stream"] == true), synthesize an SSE replay from the final
+	// non-streaming body: one content chunk + one usage chunk + [DONE].
+	// Otherwise return the non-streaming JSON as before.
+	stream := false
+	if s, ok := raw["stream"].(bool); ok {
+		stream = s
+	}
+	if stream {
+		respBody = swarmSynthesizeSSE(respBody, displayModel, totalPrompt, totalCompletion, totalBilled)
+	}
+	g.chatSuccess(w, "openai", respBody, stream, displayModel, cls.EstimatedTokens)
+}
+
+// swarmImgLabel returns the Chinese label for cls.HasImage, matching the
+// format used by the single-route 503 message.
+func swarmImgLabel(cls scheduler.Classification) string {
+	if cls.HasImage {
+		return "是"
+	}
+	return "否"
 }
 
 // swarmReplaceUsage rewrites the usage block of a non-streaming upstream
@@ -510,4 +536,58 @@ func swarmReplaceUsage(body []byte, prompt, completion, total int) []byte {
 		return body
 	}
 	return out
+}
+
+// swarmSynthesizeSSE converts a non-streaming chat completion body into an
+// SSE stream replay: one content chunk (delta with the full answer,
+// finish_reason "stop"), one usage chunk, and a [DONE] sentinel. The
+// caller's displayModel is used as the response id prefix.
+func swarmSynthesizeSSE(body []byte, displayModel string, prompt, completion, total int) []byte {
+	// Extract the content and id from the non-streaming body.
+	var parsed struct {
+		ID      string `json:"id"`
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		// If we can't parse, return the original body (non-streaming fallback).
+		return body
+	}
+	content := ""
+	if len(parsed.Choices) > 0 {
+		content = parsed.Choices[0].Message.Content
+	}
+	id := parsed.ID
+	if id == "" {
+		id = "chatcmpl-swarm"
+	}
+	// Chunk 1: content delta with finish_reason "stop".
+	chunk1 := map[string]interface{}{
+		"id": id, "object": "chat.completion.chunk",
+		"choices": []map[string]interface{}{
+			{"index": 0, "delta": map[string]interface{}{"content": content}, "finish_reason": "stop"},
+		},
+	}
+	chunk1Bytes, _ := json.Marshal(chunk1)
+	// Chunk 2: usage chunk (no choices content, just usage).
+	chunk2 := map[string]interface{}{
+		"id": id, "object": "chat.completion.chunk",
+		"choices": []map[string]interface{}{},
+		"usage": map[string]interface{}{
+			"prompt_tokens":     prompt,
+			"completion_tokens": completion,
+			"total_tokens":      total,
+		},
+	}
+	chunk2Bytes, _ := json.Marshal(chunk2)
+	var sb strings.Builder
+	sb.WriteString("data: ")
+	sb.Write(chunk1Bytes)
+	sb.WriteString("\n\ndata: ")
+	sb.Write(chunk2Bytes)
+	sb.WriteString("\n\ndata: [DONE]\n")
+	return []byte(sb.String())
 }

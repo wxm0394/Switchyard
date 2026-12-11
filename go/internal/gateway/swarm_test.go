@@ -79,10 +79,13 @@ func itoa(n int) string {
 // swarmUpstreamHandler is a configurable upstream that varies its
 // response based on the model in the request body. The perModel map
 // maps model name -> response body. A model not in the map gets a 500.
+// lastReqBody captures the most recent request body per model so tests
+// can assert on forwarded fields (e.g. clamped max_tokens).
 type swarmUpstreamHandler struct {
-	mu       sync.Mutex
-	calls    map[string]int // model -> call count
-	perModel map[string]string
+	mu          sync.Mutex
+	calls       map[string]int // model -> call count
+	perModel    map[string]string
+	lastReqBody map[string]map[string]interface{}
 }
 
 func (h *swarmUpstreamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -91,6 +94,10 @@ func (h *swarmUpstreamHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	model, _ := req["model"].(string)
 	h.mu.Lock()
 	h.calls[model]++
+	if h.lastReqBody == nil {
+		h.lastReqBody = map[string]map[string]interface{}{}
+	}
+	h.lastReqBody[model] = req
 	resp, ok := h.perModel[model]
 	h.mu.Unlock()
 	if !ok {
@@ -335,9 +342,9 @@ func TestSwarmBypassTools(t *testing.T) {
 	if rec.Code != 200 {
 		t.Fatalf("status %d, want 200, body: %s", rec.Code, rec.Body.String())
 	}
-	// Must NOT have the swarm header (bypassed).
-	if rec.Header().Get("x-gateway-swarm") == "on" {
-		t.Fatalf("swarm header must NOT be set when tools are present")
+	// Must carry the bypass-tools header (swarm skipped).
+	if rec.Header().Get("x-gateway-swarm") != "bypass-tools" {
+		t.Fatalf("x-gateway-swarm = %q, want 'bypass-tools' when tools are present", rec.Header().Get("x-gateway-swarm"))
 	}
 	// Aggregator must NOT have been called.
 	handler.mu.Lock()
@@ -372,9 +379,10 @@ func TestSwarmBypassVision(t *testing.T) {
 
 	// With vision bypass, the request goes to single-route. prop-a doesn't
 	// support vision, so it may 503 or succeed depending on HardFilter.
-	// The key assertion is that swarm was NOT triggered.
-	if rec.Header().Get("x-gateway-swarm") == "on" {
-		t.Fatalf("swarm header must NOT be set when image is present")
+	// The key assertion is that swarm was NOT triggered and the bypass
+	// reason is marked in the header.
+	if rec.Header().Get("x-gateway-swarm") != "bypass-vision" {
+		t.Fatalf("x-gateway-swarm = %q, want 'bypass-vision' when image is present", rec.Header().Get("x-gateway-swarm"))
 	}
 	handler.mu.Lock()
 	aggCalls := handler.calls["agg-model"]
@@ -411,9 +419,10 @@ func TestSwarmBypassAnthropicFormat(t *testing.T) {
 	rec := httptest.NewRecorder()
 	gw.serveChat(rec, req, raw, bodyBytes, token, "swarm", "anthropic")
 
-	// Swarm must NOT have been triggered (anthropic bypass).
-	if rec.Header().Get("x-gateway-swarm") == "on" {
-		t.Fatalf("swarm header must NOT be set for anthropic format")
+	// Swarm must NOT have been triggered (anthropic bypass) and the
+	// bypass reason must be marked in the header.
+	if rec.Header().Get("x-gateway-swarm") != "bypass-format" {
+		t.Fatalf("x-gateway-swarm = %q, want 'bypass-format' for anthropic format", rec.Header().Get("x-gateway-swarm"))
 	}
 	handler.mu.Lock()
 	aggCalls := handler.calls["agg-model"]
@@ -511,5 +520,197 @@ func TestSwarmAdminValidation(t *testing.T) {
 	gw.handleAliases(rec4, req4)
 	if rec4.Code != 400 {
 		t.Fatalf("invalid mode: status %d, want 400, body: %s", rec4.Code, rec4.Body.String())
+	}
+}
+
+// ---- Test 10: stream=true request → synthesized SSE replay ----
+
+func TestSwarmStreamingResponse(t *testing.T) {
+	handler := &swarmUpstreamHandler{
+		calls: map[string]int{},
+		perModel: map[string]string{
+			"prop-a":    swarmChatResponse("Stream answer A", 100),
+			"prop-b":    swarmChatResponse("Stream answer B", 110),
+			"agg-model": swarmChatResponse("Streamed final answer", 200),
+		},
+	}
+	up := httptest.NewServer(handler)
+	defer up.Close()
+	gw, _ := swarmTestGateway(t, up.URL+"/v1")
+
+	// stream=true request → swarm must return a synthesized SSE stream.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"swarm","stream":true,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-portal-test")
+	rec := httptest.NewRecorder()
+	gw.HandleChat(rec, req)
+
+	if rec.Code != 200 {
+		t.Fatalf("swarm status %d, want 200, body: %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); ct != "text/event-stream" {
+		t.Fatalf("Content-Type = %q, want text/event-stream", ct)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "Streamed final answer") {
+		t.Fatalf("SSE body must contain the aggregator answer, got: %s", body)
+	}
+	if !strings.Contains(body, "data: [DONE]") {
+		t.Fatalf("SSE body must end with [DONE], got: %s", body)
+	}
+	// The usage chunk must carry the summed total (100+110+200=410).
+	if !strings.Contains(body, `"total_tokens":410`) {
+		t.Fatalf("SSE body must carry summed total_tokens 410, got: %s", body)
+	}
+}
+
+// ---- Test 11: first aggregator fails, second succeeds ----
+
+func TestSwarmAggregatorFallback(t *testing.T) {
+	handler := &swarmUpstreamHandler{
+		calls: map[string]int{},
+		perModel: map[string]string{
+			"prop-a": swarmChatResponse("Proposal A", 90),
+			"prop-b": swarmChatResponse("Proposal B", 95),
+			"agg-1":  "", // first aggregator returns 500
+			"agg-2":  swarmChatResponse("Fallback aggregator answer", 300),
+		},
+	}
+	up := httptest.NewServer(handler)
+	defer up.Close()
+	gw, mem := swarmTestGateway(t, up.URL+"/v1")
+
+	// Add two more aggregator routes and point the alias at all three, in order.
+	for _, m := range []string{"agg-1", "agg-2"} {
+		_ = mem.UpsertRoute(scheduler.Route{
+			ID: "r-" + m, Name: "Aggregator " + m, ProviderKeyID: "k1",
+			ModelID: m, DisplayName: m, BaseURL: up.URL + "/v1", ProviderType: "openai-compatible",
+			UpstreamModel: m, TaskRole: "auto", RouteState: "healthy", CircuitState: "closed",
+			SupportsVision: false, SupportsTools: true, SupportsJSONMode: true, SupportsStreaming: true,
+			MaxContext: 128000, ReliabilityScore: 100, CostWeight: 1, Enabled: true,
+		})
+	}
+	_ = mem.UpsertAlias(store.Alias{
+		ID: "a-swarm", Alias: "swarm",
+		TargetModels:      []string{"prop-a", "prop-b"},
+		Mode:              "swarm",
+		AggregatorModels:  []string{"agg-1", "agg-2"},
+		SwarmMaxProposers: 5,
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"swarm","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-portal-test")
+	rec := httptest.NewRecorder()
+	gw.HandleChat(rec, req)
+
+	if rec.Code != 200 {
+		t.Fatalf("swarm status %d, want 200, body: %s", rec.Code, rec.Body.String())
+	}
+	// Must return the second aggregator's answer.
+	if !strings.Contains(rec.Body.String(), "Fallback aggregator answer") {
+		t.Fatalf("swarm body must contain the fallback aggregator output, got: %s", rec.Body.String())
+	}
+	// agg-1 must have been attempted (and failed), agg-2 must have succeeded.
+	handler.mu.Lock()
+	agg1Calls := handler.calls["agg-1"]
+	agg2Calls := handler.calls["agg-2"]
+	handler.mu.Unlock()
+	if agg1Calls != 1 {
+		t.Fatalf("agg-1 called %d times, want 1 (attempted first)", agg1Calls)
+	}
+	if agg2Calls != 1 {
+		t.Fatalf("agg-2 called %d times, want 1", agg2Calls)
+	}
+	// Audit rows: 2 proposers + 1 successful aggregator (agg-2) = 3.
+	logs, _ := mem.ListAudit(20, 0)
+	if len(logs) != 3 {
+		t.Fatalf("audit rows = %d, want 3 (2 proposers + 1 aggregator)", len(logs))
+	}
+}
+
+// ---- Test 12: proposer max_tokens clamped to 8192 ----
+
+func TestSwarmMaxTokensClamp(t *testing.T) {
+	handler := &swarmUpstreamHandler{
+		calls: map[string]int{},
+		perModel: map[string]string{
+			"prop-a":    swarmChatResponse("Clamped A", 100),
+			"prop-b":    swarmChatResponse("Clamped B", 110),
+			"agg-model": swarmChatResponse("Clamped final", 200),
+		},
+	}
+	up := httptest.NewServer(handler)
+	defer up.Close()
+	gw, _ := swarmTestGateway(t, up.URL+"/v1")
+
+	// Client asks for 65536 max_tokens → proposers must receive 8192.
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"swarm","max_tokens":65536,"messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-portal-test")
+	rec := httptest.NewRecorder()
+	gw.HandleChat(rec, req)
+
+	if rec.Code != 200 {
+		t.Fatalf("swarm status %d, want 200, body: %s", rec.Code, rec.Body.String())
+	}
+	handler.mu.Lock()
+	propAReq := handler.lastReqBody["prop-a"]
+	propBReq := handler.lastReqBody["prop-b"]
+	handler.mu.Unlock()
+	if propAReq == nil || propBReq == nil {
+		t.Fatalf("proposers must have been called")
+	}
+	for _, name := range []string{"prop-a", "prop-b"} {
+		mt, ok := handler.lastReqBody[name]["max_tokens"].(float64)
+		if !ok || int(mt) != 8192 {
+			t.Fatalf("%s max_tokens = %v, want 8192", name, handler.lastReqBody[name]["max_tokens"])
+		}
+	}
+}
+
+// ---- Test 13: PATCH partial update keeps other fields ----
+
+func TestSwarmPatchPartialUpdate(t *testing.T) {
+	gw, _ := swarmTestGateway(t, "http://example.invalid/v1")
+
+	// Create a swarm alias with two aggregators.
+	body := `{"alias":"patch-swarm","targetModels":["prop-a","prop-b"],"mode":"swarm","aggregatorModels":["agg-model"],"swarmMaxProposers":3}`
+	req := httptest.NewRequest(http.MethodPost, "/api/gateway/aliases", strings.NewReader(body))
+	rec := httptest.NewRecorder()
+	gw.handleAliases(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("create alias: status %d, want 200, body: %s", rec.Code, rec.Body.String())
+	}
+	var created map[string]interface{}
+	_ = json.Unmarshal(rec.Body.Bytes(), &created)
+	id, _ := created["id"].(string)
+	if id == "" {
+		t.Fatalf("created alias must have an id")
+	}
+
+	// PATCH only aggregatorModels → mode/targetModels/swarmMaxProposers must stay.
+	patch := `{"aggregatorModels":["agg-model","agg-2"]}`
+	preq := httptest.NewRequest(http.MethodPatch, "/api/gateway/aliases/"+id, strings.NewReader(patch))
+	prec := httptest.NewRecorder()
+	gw.handleAliasByID(prec, preq)
+	if prec.Code != 200 {
+		t.Fatalf("patch alias: status %d, want 200, body: %s", prec.Code, prec.Body.String())
+	}
+	var patched map[string]interface{}
+	_ = json.Unmarshal(prec.Body.Bytes(), &patched)
+	if patched["mode"] != "swarm" {
+		t.Fatalf("patched mode = %v, want 'swarm' (must be preserved)", patched["mode"])
+	}
+	tm, _ := patched["targetModels"].([]interface{})
+	if len(tm) != 2 {
+		t.Fatalf("patched targetModels = %v, want 2 entries (must be preserved)", patched["targetModels"])
+	}
+	if int(patched["swarmMaxProposers"].(float64)) != 3 {
+		t.Fatalf("patched swarmMaxProposers = %v, want 3 (must be preserved)", patched["swarmMaxProposers"])
+	}
+	agg, _ := patched["aggregatorModels"].([]interface{})
+	if len(agg) != 2 || agg[0] != "agg-model" || agg[1] != "agg-2" {
+		t.Fatalf("patched aggregatorModels = %v, want [agg-model agg-2]", patched["aggregatorModels"])
 	}
 }

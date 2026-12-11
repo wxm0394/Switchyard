@@ -754,11 +754,24 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 	//   - Anthropic format (swarm returns OpenAI-format JSON)
 	//   - pin header (explicit pin wins over swarm)
 	//   - act pool (Plan/Act is a single-route concern)
-	if resolvedAlias != nil && resolvedAlias.Mode == "swarm" &&
-		toolsLen == 0 && !cls.HasImage && format != "anthropic" &&
-		explicitPin == "" && !actPool {
-		g.serveSwarm(w, r, raw, bodyBytes, token, displayModel, cls, *resolvedAlias, enabledRoutes, keys, cfg)
-		return
+	if resolvedAlias != nil && resolvedAlias.Mode == "swarm" {
+		// A swarm-mode alias was resolved but a bypass condition applies.
+		// Fall back to the single-route path and mark the reason in a
+		// response header so callers can tell swarm was skipped. Pin and
+		// act-pool bypasses do not set the header (they are not swarm
+		// capability limits, just explicit routing choices).
+		if toolsLen > 0 {
+			w.Header().Set("x-gateway-swarm", "bypass-tools")
+		} else if cls.HasImage {
+			w.Header().Set("x-gateway-swarm", "bypass-vision")
+		} else if format == "anthropic" {
+			w.Header().Set("x-gateway-swarm", "bypass-format")
+		}
+		if toolsLen == 0 && !cls.HasImage && format != "anthropic" &&
+			explicitPin == "" && !actPool {
+			g.serveSwarm(w, r, raw, bodyBytes, token, displayModel, cls, *resolvedAlias, enabledRoutes, keys, cfg)
+			return
+		}
 	}
 	// Vision universal: when the request contains an image, vision
 	// routes must not be excluded by the Plan/Act pool choice.
