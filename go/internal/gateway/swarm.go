@@ -284,6 +284,40 @@ func (g *Gateway) swarmCallOne(ctx context.Context, cand scheduler.Candidate, re
 	return resp.StatusCode, body, billed, nil
 }
 
+// dedupCandidatesByKey prevents a single fan-out from hitting the same
+// provider key multiple times when multiple distinct keys are available
+// (avoiding self-inflicted 429 cooldowns on thin pools). When all candidates
+// share a single key (e.g. a single proxy/aggregator key), multiple distinct
+// models are preserved up to max.
+func dedupCandidatesByKey(cands []scheduler.Candidate, max int) []scheduler.Candidate {
+	if len(cands) == 0 || max <= 0 {
+		return nil
+	}
+	distinctKeys := map[string]bool{}
+	for _, c := range cands {
+		distinctKeys[c.Key.ID] = true
+	}
+	if len(distinctKeys) <= 1 {
+		if len(cands) > max {
+			return cands[:max]
+		}
+		return cands
+	}
+	seenKey := map[string]bool{}
+	out := make([]scheduler.Candidate, 0, max)
+	for _, c := range cands {
+		if seenKey[c.Key.ID] {
+			continue
+		}
+		seenKey[c.Key.ID] = true
+		out = append(out, c)
+		if len(out) >= max {
+			break
+		}
+	}
+	return out
+}
+
 // swarmGroupCandidatesByModel groups healthy candidates by ModelID while
 // preserving their scored order within each model, so multi-route / multi-key
 // models can fail over across routes instead of overwriting each other.
@@ -434,9 +468,7 @@ func (g *Gateway) serveSwarm(w http.ResponseWriter, r *http.Request, raw map[str
 		maxProposers = 5
 	}
 	proposerCands, _ := g.selectCandidates(cls, "", alias.TargetModels, enabledRoutes, keys, cfg)
-	if len(proposerCands) > maxProposers {
-		proposerCands = proposerCands[:maxProposers]
-	}
+	proposerCands = dedupCandidatesByKey(proposerCands, maxProposers)
 
 	var validProposals []swarmSubCall
 	if len(proposerCands) > 0 {

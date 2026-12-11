@@ -67,7 +67,7 @@ func (s *SQLiteStore) ListKeys() ([]scheduler.ProviderKey, error) {
 }
 
 func (s *SQLiteStore) ListAliases() ([]Alias, error) {
-	rows, err := s.db.Query(`SELECT id, alias, target_models_json, description, created_at, mode, aggregator_models_json, swarm_max_proposers FROM model_aliases ORDER BY created_at`)
+	rows, err := s.db.Query(`SELECT id, alias, target_models_json, description, created_at, mode, aggregator_models_json, swarm_max_proposers, race_hedge_delay_ms FROM model_aliases ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -76,7 +76,7 @@ func (s *SQLiteStore) ListAliases() ([]Alias, error) {
 	for rows.Next() {
 		var a Alias
 		var tj, desc, agg, mode sql.NullString
-		if err := rows.Scan(&a.ID, &a.Alias, &tj, &desc, &a.CreatedAt, &mode, &agg, &a.SwarmMaxProposers); err != nil {
+		if err := rows.Scan(&a.ID, &a.Alias, &tj, &desc, &a.CreatedAt, &mode, &agg, &a.SwarmMaxProposers, &a.RaceHedgeDelayMs); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(tj.String), &a.TargetModels)
@@ -96,7 +96,7 @@ func (s *SQLiteStore) ListAliases() ([]Alias, error) {
 func (s *SQLiteStore) GetAlias(name string) (*Alias, error) {
 	var a Alias
 	var tj, desc, agg, mode sql.NullString
-	err := s.db.QueryRow(`SELECT id, alias, target_models_json, description, created_at, mode, aggregator_models_json, swarm_max_proposers FROM model_aliases WHERE alias=?`, name).Scan(&a.ID, &a.Alias, &tj, &desc, &a.CreatedAt, &mode, &agg, &a.SwarmMaxProposers)
+	err := s.db.QueryRow(`SELECT id, alias, target_models_json, description, created_at, mode, aggregator_models_json, swarm_max_proposers, race_hedge_delay_ms FROM model_aliases WHERE alias=?`, name).Scan(&a.ID, &a.Alias, &tj, &desc, &a.CreatedAt, &mode, &agg, &a.SwarmMaxProposers, &a.RaceHedgeDelayMs)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -402,10 +402,14 @@ func (s *SQLiteStore) UpsertAlias(a Alias) error {
 	if maxProposers <= 0 {
 		maxProposers = 5
 	}
-	_, err := s.db.Exec(`INSERT INTO model_aliases (id, alias, target_models_json, description, created_at, mode, aggregator_models_json, swarm_max_proposers) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET alias=excluded.alias, target_models_json=excluded.target_models_json, description=excluded.description, mode=excluded.mode, aggregator_models_json=excluded.aggregator_models_json, swarm_max_proposers=excluded.swarm_max_proposers`, a.ID, a.Alias, string(tj), a.Description, time.Now().Format(time.RFC3339), mode, string(agg), maxProposers)
+	hedgeDelay := a.RaceHedgeDelayMs
+	if hedgeDelay < 0 {
+		hedgeDelay = 0
+	}
+	_, err := s.db.Exec(`INSERT INTO model_aliases (id, alias, target_models_json, description, created_at, mode, aggregator_models_json, swarm_max_proposers, race_hedge_delay_ms) VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET alias=excluded.alias, target_models_json=excluded.target_models_json, description=excluded.description, mode=excluded.mode, aggregator_models_json=excluded.aggregator_models_json, swarm_max_proposers=excluded.swarm_max_proposers, race_hedge_delay_ms=excluded.race_hedge_delay_ms`, a.ID, a.Alias, string(tj), a.Description, time.Now().Format(time.RFC3339), mode, string(agg), maxProposers, hedgeDelay)
 	if err != nil {
 		// Alias unique constraint on alias name: fall back to update by alias.
-		_, err = s.db.Exec(`UPDATE model_aliases SET target_models_json=?, description=?, mode=?, aggregator_models_json=?, swarm_max_proposers=? WHERE alias=?`, string(tj), a.Description, mode, string(agg), maxProposers, a.Alias)
+		_, err = s.db.Exec(`UPDATE model_aliases SET target_models_json=?, description=?, mode=?, aggregator_models_json=?, swarm_max_proposers=?, race_hedge_delay_ms=? WHERE alias=?`, string(tj), a.Description, mode, string(agg), maxProposers, hedgeDelay, a.Alias)
 	}
 	return err
 }
