@@ -896,6 +896,66 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 		g.keyPacer().RecordDispatch(cand.Key.ID, cand.Key.RPMLimit, time.Now())
 		tier := upstream.TimeoutTierFor(cand.Route.ID, cand.Route.Name, cand.Route.ModelID, cand.Route.UpstreamModel, cand.Route.BaseURL, cand.Route.TaskRole, stream)
 		attemptStart := time.Now()
+		if stream {
+			sr := g.callUpstreamStream(r.Context(), w, cand, bodyBytes, format, displayModel, cls.EstimatedTokens, tier.TimeoutMs, streamIdleChunkTimeout)
+			attemptDur := time.Since(attemptStart)
+			latency := int(time.Since(start).Milliseconds())
+			if !sr.committed {
+				if sr.clientAborted {
+					return
+				}
+				if sr.emptyStream {
+					chain = append(chain, fmt.Sprintf("%s (%s)", cand.Route.ModelID, "fail_empty_content"))
+					_ = g.Store.RecordFailure(cand.Route.ID, cand.Key.ID, "fail_empty_content", "Streaming response carried no assistant content or tool_calls", latency, false)
+					g.observe(cand, sizeClass, bridge.CategoryEmptyStream, attemptDur, true)
+					lastStatus = 502
+					continue
+				}
+				if sr.upstreamErr != nil {
+					chain = append(chain, fmt.Sprintf("%s (%d %s)", cand.Route.ModelID, sr.statusCode, sr.upstreamErr.Category))
+					g.applyFailure(cand, sr.upstreamErr, sr.statusCode, latency)
+					g.observe(cand, sizeClass, string(sr.upstreamErr.Category), attemptDur, true)
+					lastStatus = sr.statusCode
+					continue
+				}
+				continue
+			}
+			// Committed stream already flushed live to w. Record metrics & audit.
+			billed := sr.totalTokens
+			usageSource := "upstream"
+			if billed <= 0 {
+				billed = cls.EstimatedTokens
+				usageSource = "estimate"
+			}
+			_ = g.Store.RecordSuccess(cand.Route.ID, cand.Key.ID, billed, 0, latency)
+			g.observe(cand, sizeClass, bridge.CategoryOK, attemptDur, true)
+			_ = g.Store.ResetKey429(cand.Key.ID)
+			g.keyPacer().RecordSuccess(cand.Key.ID)
+			if cls.IsExplicitSession {
+				_ = g.Store.SetAffinity(cls.SessionKey, cand.Route.ID, cand.Key.ID, 1800)
+			}
+			_ = g.Store.IncrementTokenUsage(token.ID, billed)
+			chain = append(chain, fmt.Sprintf("%s (200 校验通过)", cand.Route.ModelID))
+			chainJSON, _ := json.Marshal(chain)
+			var costUSD *float64
+			if sr.hasUsageSplit {
+				if v, found := CostFor(cand.Route.ModelID, int64(sr.promptTokens), int64(sr.completionTokens)); found {
+					costUSD = &v
+				}
+			}
+			ttftVal := sr.ttftMs
+			_ = g.Store.AddAudit(store.AuditRow{
+				RequestID: newRequestID(), Timestamp: time.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00"),
+				SessionKey: cls.SessionKey, ClientTokenID: token.ID, ClientTokenName: token.Name,
+				DetectedTaskType: cls.TaskType, IsPrivate: cls.IsPrivate,
+				SelectedProviderKeyID: cand.Key.ID, SelectedRouteID: cand.Route.ID, SelectedModelID: cand.Route.ModelID,
+				FailoverChainJSON: string(chainJSON), EstimatedTokens: cls.EstimatedTokens, BilledTokens: billed, CostUSD: costUSD,
+				UsageSource: usageSource, LatencyMs: latency, TTFTMs: &ttftVal, StatusCode: 200, ValidatorResult: "unverified",
+				PreviewPrompt: previewPrompt(msgs), RequestedModel: rawModel,
+			})
+			_ = g.AutoEnrollRoute(cand.Route)
+			return
+		}
 		status, respBody, usage, upstreamErr := g.callUpstream(cand, bodyBytes, raw, stream, tier.TimeoutMs)
 		attemptDur := time.Since(attemptStart)
 		latency := int(time.Since(start).Milliseconds())
@@ -1376,7 +1436,7 @@ func (g *Gateway) callUpstream(cand scheduler.Candidate, origBody []byte, raw ma
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+key)
-	client := &http.Client{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+	client := pooledHTTPClient(timeoutMs)
 	resp, err := client.Do(req)
 	if err == nil && resp != nil {
 		g.ObserveUpstreamRateLimitHeaders(cand.Key.ID, resp.Header)

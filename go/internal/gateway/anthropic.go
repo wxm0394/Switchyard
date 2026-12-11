@@ -27,6 +27,7 @@
 package gateway
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
@@ -683,149 +684,190 @@ func writeAnthropicEvent(sb *strings.Builder, event string, v interface{}) {
 // A usage chunk (when the upstream sends one) replaces the prompt
 // estimate in the final usage; without it, message_start carries the
 // gateway's estimate and output_tokens stays 0.
-func translateOpenAISSEToAnthropic(respBody []byte, displayModel string, estPromptTokens int) []byte {
+// anthropicStreamTranslator incrementally converts OpenAI SSE data lines
+// into Anthropic Messages SSE events so live streams can be flushed
+// chunk-by-chunk without full-body buffering.
+type anthropicStreamTranslator struct {
+	displayModel string
+	msgID        string
+	nextBlock    int
+	textIdx      int
+	toolIdx      map[int]int
+	finishReason string
+	hasToolCalls bool
+	inTok        int
+	outTok       int
+}
+
+func newAnthropicStreamTranslator(displayModel string, estPromptTokens int) *anthropicStreamTranslator {
+	return &anthropicStreamTranslator{
+		displayModel: displayModel,
+		msgID:        newAnthropicMessageID(),
+		textIdx:      -1,
+		toolIdx:      map[int]int{},
+		inTok:        estPromptTokens,
+	}
+}
+
+func (t *anthropicStreamTranslator) Start() []byte {
 	var sb strings.Builder
-	msgID := newAnthropicMessageID()
 	writeAnthropicEvent(&sb, "message_start", map[string]interface{}{
 		"type": "message_start",
 		"message": map[string]interface{}{
-			"id":            msgID,
+			"id":            t.msgID,
 			"type":          "message",
 			"role":          "assistant",
-			"model":         displayModel,
+			"model":         t.displayModel,
 			"content":       []interface{}{},
 			"stop_reason":   nil,
 			"stop_sequence": nil,
 			"usage": map[string]interface{}{
-				"input_tokens":  estPromptTokens,
+				"input_tokens":  t.inTok,
 				"output_tokens": 0,
 			},
 		},
 	})
-	nextBlock := 0
-	textIdx := -1
-	toolIdx := map[int]int{}
-	finishReason := ""
-	hasToolCalls := false
-	inTok, outTok := estPromptTokens, 0
-	closeText := func() {
-		if textIdx >= 0 {
-			writeAnthropicEvent(&sb, "content_block_stop", map[string]interface{}{
-				"type":  "content_block_stop",
-				"index": textIdx,
-			})
-			textIdx = -1
-		}
+	return []byte(sb.String())
+}
+
+func (t *anthropicStreamTranslator) closeText(sb *strings.Builder) {
+	if t.textIdx >= 0 {
+		writeAnthropicEvent(sb, "content_block_stop", map[string]interface{}{
+			"type":  "content_block_stop",
+			"index": t.textIdx,
+		})
+		t.textIdx = -1
 	}
-	closeTools := func() {
-		for oi, ai := range toolIdx {
-			writeAnthropicEvent(&sb, "content_block_stop", map[string]interface{}{
-				"type":  "content_block_stop",
-				"index": ai,
-			})
-			delete(toolIdx, oi)
-		}
+}
+
+func (t *anthropicStreamTranslator) closeTools(sb *strings.Builder) {
+	for oi, ai := range t.toolIdx {
+		writeAnthropicEvent(sb, "content_block_stop", map[string]interface{}{
+			"type":  "content_block_stop",
+			"index": ai,
+		})
+		delete(t.toolIdx, oi)
 	}
-	for _, line := range strings.Split(string(respBody), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "data:") {
-			continue
+}
+
+func (t *anthropicStreamTranslator) FeedLine(line string) []byte {
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "data:") {
+		return nil
+	}
+	payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+	if payload == "" || payload == "[DONE]" {
+		return nil
+	}
+	var chunk openAIStreamChunk
+	if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+		return nil
+	}
+	if chunk.Usage != nil {
+		if chunk.Usage.PromptTokens > 0 {
+			t.inTok = chunk.Usage.PromptTokens
 		}
-		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if payload == "" || payload == "[DONE]" {
-			continue
+		t.outTok = chunk.Usage.CompletionTokens
+	}
+	var sb strings.Builder
+	for _, ch := range chunk.Choices {
+		if ch.FinishReason != "" {
+			t.finishReason = ch.FinishReason
 		}
-		var chunk openAIStreamChunk
-		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
-			continue
-		}
-		if chunk.Usage != nil {
-			if chunk.Usage.PromptTokens > 0 {
-				inTok = chunk.Usage.PromptTokens
+		d := ch.Delta
+		if d.Content != "" {
+			if t.textIdx < 0 {
+				t.closeTools(&sb)
+				writeAnthropicEvent(&sb, "content_block_start", map[string]interface{}{
+					"type":  "content_block_start",
+					"index": t.nextBlock,
+					"content_block": map[string]interface{}{
+						"type": "text",
+						"text": "",
+					},
+				})
+				t.textIdx = t.nextBlock
+				t.nextBlock++
 			}
-			outTok = chunk.Usage.CompletionTokens
+			writeAnthropicEvent(&sb, "content_block_delta", map[string]interface{}{
+				"type":  "content_block_delta",
+				"index": t.textIdx,
+				"delta": map[string]interface{}{
+					"type": "text_delta",
+					"text": d.Content,
+				},
+			})
 		}
-		for _, ch := range chunk.Choices {
-			if ch.FinishReason != "" {
-				finishReason = ch.FinishReason
-			}
-			d := ch.Delta
-			if d.Content != "" {
-				if textIdx < 0 {
-					closeTools()
-					writeAnthropicEvent(&sb, "content_block_start", map[string]interface{}{
-						"type":  "content_block_start",
-						"index": nextBlock,
-						"content_block": map[string]interface{}{
-							"type": "text",
-							"text": "",
-						},
-					})
-					textIdx = nextBlock
-					nextBlock++
+		for _, tc := range d.ToolCalls {
+			t.hasToolCalls = true
+			ai, open := t.toolIdx[tc.Index]
+			if !open {
+				if tc.ID == "" {
+					continue
 				}
+				t.closeText(&sb)
+				writeAnthropicEvent(&sb, "content_block_start", map[string]interface{}{
+					"type":  "content_block_start",
+					"index": t.nextBlock,
+					"content_block": map[string]interface{}{
+						"type":  "tool_use",
+						"id":    tc.ID,
+						"name":  tc.Function.Name,
+						"input": map[string]interface{}{},
+					},
+				})
+				ai = t.nextBlock
+				t.toolIdx[tc.Index] = ai
+				t.nextBlock++
+			}
+			if tc.Function.Arguments != "" {
 				writeAnthropicEvent(&sb, "content_block_delta", map[string]interface{}{
 					"type":  "content_block_delta",
-					"index": textIdx,
+					"index": ai,
 					"delta": map[string]interface{}{
-						"type": "text_delta",
-						"text": d.Content,
+						"type":         "input_json_delta",
+						"partial_json": tc.Function.Arguments,
 					},
 				})
 			}
-			for _, tc := range d.ToolCalls {
-				hasToolCalls = true
-				ai, open := toolIdx[tc.Index]
-				if !open {
-					if tc.ID == "" {
-						// Arguments without a preceding id chunk
-						// cannot start a tool_use block; drop it
-						// rather than emit an id-less block.
-						continue
-					}
-					closeText()
-					writeAnthropicEvent(&sb, "content_block_start", map[string]interface{}{
-						"type":  "content_block_start",
-						"index": nextBlock,
-						"content_block": map[string]interface{}{
-							"type":  "tool_use",
-							"id":    tc.ID,
-							"name":  tc.Function.Name,
-							"input": map[string]interface{}{},
-						},
-					})
-					ai = nextBlock
-					toolIdx[tc.Index] = ai
-					nextBlock++
-				}
-				if tc.Function.Arguments != "" {
-					writeAnthropicEvent(&sb, "content_block_delta", map[string]interface{}{
-						"type":  "content_block_delta",
-						"index": ai,
-						"delta": map[string]interface{}{
-							"type":         "input_json_delta",
-							"partial_json": tc.Function.Arguments,
-						},
-					})
-				}
-			}
 		}
 	}
-	closeText()
-	closeTools()
+	if sb.Len() == 0 {
+		return nil
+	}
+	return []byte(sb.String())
+}
+
+func (t *anthropicStreamTranslator) Finish() []byte {
+	var sb strings.Builder
+	t.closeText(&sb)
+	t.closeTools(&sb)
 	writeAnthropicEvent(&sb, "message_delta", map[string]interface{}{
 		"type": "message_delta",
 		"delta": map[string]interface{}{
-			"stop_reason":   anthropicStopReason(finishReason, hasToolCalls),
+			"stop_reason":   anthropicStopReason(t.finishReason, t.hasToolCalls),
 			"stop_sequence": nil,
 		},
 		"usage": map[string]interface{}{
-			"input_tokens":  inTok,
-			"output_tokens": outTok,
+			"input_tokens":  t.inTok,
+			"output_tokens": t.outTok,
 		},
 	})
 	writeAnthropicEvent(&sb, "message_stop", map[string]interface{}{
 		"type": "message_stop",
 	})
 	return []byte(sb.String())
+}
+
+func translateOpenAISSEToAnthropic(respBody []byte, displayModel string, estPromptTokens int) []byte {
+	tr := newAnthropicStreamTranslator(displayModel, estPromptTokens)
+	var out bytes.Buffer
+	out.Write(tr.Start())
+	for _, line := range strings.Split(string(respBody), "\n") {
+		if ev := tr.FeedLine(line); len(ev) > 0 {
+			out.Write(ev)
+		}
+	}
+	out.Write(tr.Finish())
+	return out.Bytes()
 }
