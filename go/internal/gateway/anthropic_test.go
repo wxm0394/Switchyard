@@ -185,8 +185,15 @@ func TestTranslateAnthropicRequest(t *testing.T) {
 		t.Fatalf("messages = %v", raw["messages"])
 	}
 	sys := msgs[0].(map[string]interface{})
-	if sys["role"] != "system" || sys["content"] != "You are a coder." {
+	sysParts, ok := sys["content"].([]interface{})
+	if sys["role"] != "system" || !ok || len(sysParts) != 1 {
 		t.Errorf("system message = %v", sys)
+	} else {
+		p0 := sysParts[0].(map[string]interface{})
+		cc, _ := p0["cache_control"].(map[string]interface{})
+		if p0["text"] != "You are a coder." || cc["type"] != "ephemeral" {
+			t.Errorf("system part = %v", p0)
+		}
 	}
 	tools, ok := raw["tools"].([]interface{})
 	if !ok || len(tools) != 1 {

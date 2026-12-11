@@ -942,7 +942,15 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 				usageSource = "estimate"
 			}
 			_ = g.Store.RecordSuccess(cand.Route.ID, cand.Key.ID, billed, 0, latency)
-			g.observe(cand, sizeClass, bridge.CategoryOK, attemptDur, true)
+			// Feed real TTFT (instead of full-generation wall time) into MAB so
+			// fast-starting long outputs are not penalized as slow routes. Pass
+			// stream=false when real TTFT was measured because bridge.Observe
+			// drops latency when stream=true (legacy buffered-stream behavior).
+			if sr.ttft > 0 {
+				g.observe(cand, sizeClass, bridge.CategoryOK, sr.ttft, false)
+			} else {
+				g.observe(cand, sizeClass, bridge.CategoryOK, attemptDur, true)
+			}
 			_ = g.Store.ResetKey429(cand.Key.ID)
 			g.keyPacer().RecordSuccess(cand.Key.ID)
 			if cls.IsExplicitSession {

@@ -131,7 +131,7 @@ func TestObservationPoints(t *testing.T) {
 		wantLatencyOK bool
 	}{
 		{"success", okHandler(20 * time.Millisecond), plainReq, 1, 0, true, true},
-		{"success on a stream drops latency", sseHandler(goodStream), streamReq, 1, 0, true, false},
+		{"success on a stream records TTFT latency", sseHandler(goodStream), streamReq, 1, 0, true, true},
 		{"upstream 500", statusHandler(0, 500, `{"error":{"message":"boom"}}`), plainReq, 0, 1, true, false},
 		{"upstream 429", statusHandler(0, 429, `{"error":{"message":"slow down"}}`), plainReq, 0, 0.3, true, false},
 		{"validator failure (empty content)", statusHandler(0, 200, `{"id":"x","choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop"}]}`), plainReq, 0, 0.7, true, false},

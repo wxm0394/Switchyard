@@ -59,6 +59,7 @@ func pooledHTTPClient(timeoutMs int) *http.Client {
 
 type streamResult struct {
 	committed        bool
+	ttft             time.Duration
 	ttftMs           int
 	promptTokens     int
 	completionTokens int
@@ -257,7 +258,8 @@ func (g *Gateway) callUpstreamStream(
 
 	commit := func() {
 		res.committed = true
-		res.ttftMs = int(time.Since(reqStart).Milliseconds())
+		res.ttft = time.Since(reqStart)
+		res.ttftMs = int(res.ttft.Milliseconds())
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("X-Accel-Buffering", "no")

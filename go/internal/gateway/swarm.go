@@ -45,6 +45,7 @@ type swarmSubCall struct {
 	completionTok int
 	hasUsageSplit bool
 	latencyMs     int
+	ttft          time.Duration
 	ttftMs        int
 	streamed      bool
 	role          string // e.g. "swarm:proposer:<model> (200)"
@@ -505,6 +506,7 @@ func (g *Gateway) tryOneAggregatorStream(
 		completionTok: sr.completionTokens,
 		hasUsageSplit: sr.hasUsageSplit,
 		latencyMs:     latencyMs,
+		ttft:          sr.ttft,
 		ttftMs:        sr.ttftMs,
 		streamed:      true,
 		role:          fmt.Sprintf("%s:%s (200 stream)", rolePrefix, ac.Route.ModelID),
@@ -850,7 +852,11 @@ func (g *Gateway) recordSwarmAuditAndMetrics(raw map[string]interface{}, token *
 			PreviewPrompt: previewPrompt(msgs), RequestedModel: rawModel, SwarmGroupID: groupID,
 		})
 		_ = g.Store.RecordSuccess(sc.cand.Route.ID, sc.cand.Key.ID, billed, 0, sc.latencyMs)
-		g.observe(sc.cand, scheduler.SizeClassOf(cls.EstimatedTokens), "ok", time.Duration(sc.latencyMs)*time.Millisecond, sc.streamed)
+		if sc.streamed && sc.ttft > 0 {
+			g.observe(sc.cand, scheduler.SizeClassOf(cls.EstimatedTokens), "ok", sc.ttft, false)
+		} else {
+			g.observe(sc.cand, scheduler.SizeClassOf(cls.EstimatedTokens), "ok", time.Duration(sc.latencyMs)*time.Millisecond, sc.streamed)
+		}
 		_ = g.Store.ResetKey429(sc.cand.Key.ID)
 		g.keyPacer().RecordSuccess(sc.cand.Key.ID)
 	}
