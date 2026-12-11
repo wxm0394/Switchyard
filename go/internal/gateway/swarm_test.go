@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wxm0394/Switchyard/internal/crypto"
 	"github.com/wxm0394/Switchyard/internal/scheduler"
@@ -264,12 +265,13 @@ func TestSwarmNoValidProposals(t *testing.T) {
 	if !strings.Contains(rec.Body.String(), "no_healthy_route") {
 		t.Fatalf("503 body must carry no_healthy_route: %s", rec.Body.String())
 	}
-	// Aggregator must NOT have been called.
+	// With 0 valid proposals, swarm degrades to trying the aggregator directly
+	// (which also returns 500 here), before returning 503.
 	handler.mu.Lock()
 	aggCalls := handler.calls["agg-model"]
 	handler.mu.Unlock()
-	if aggCalls != 0 {
-		t.Fatalf("aggregator called %d times, want 0 (no valid proposals)", aggCalls)
+	if aggCalls != 1 {
+		t.Fatalf("aggregator called %d times, want 1 (direct fallback attempt)", aggCalls)
 	}
 	// No audit rows (all proposals failed).
 	logs, _ := mem.ListAudit(20, 0)
@@ -712,5 +714,174 @@ func TestSwarmPatchPartialUpdate(t *testing.T) {
 	agg, _ := patched["aggregatorModels"].([]interface{})
 	if len(agg) != 2 || agg[0] != "agg-model" || agg[1] != "agg-2" {
 		t.Fatalf("patched aggregatorModels = %v, want [agg-model agg-2]", patched["aggregatorModels"])
+	}
+}
+
+
+// ---- Test 14: 0 valid proposals + healthy aggregator → direct fallback (no 503) ----
+
+func TestSwarmNoValidProposalsFallbackToAggregator(t *testing.T) {
+	handler := &swarmUpstreamHandler{
+		calls: map[string]int{},
+		perModel: map[string]string{
+			"prop-a":    `{"id":"x","choices":[{"message":{"content":""},"finish_reason":"stop"}],"usage":{"total_tokens":50}}`,
+			"prop-b":    `{"id":"x","choices":[{"message":{"content":""},"finish_reason":"stop"}],"usage":{"total_tokens":50}}`,
+			"agg-model": swarmChatResponse("Direct aggregator answer for SQL", 180),
+		},
+	}
+	up := httptest.NewServer(handler)
+	defer up.Close()
+	gw, mem := swarmTestGateway(t, up.URL+"/v1")
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"swarm","messages":[{"role":"user","content":"Write a SQL query"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-portal-test")
+	rec := httptest.NewRecorder()
+	gw.HandleChat(rec, req)
+
+	if rec.Code != 200 {
+		t.Fatalf("status %d, want 200 (fallback to aggregator), body: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("x-gateway-swarm") != "fallback-aggregator" {
+		t.Fatalf("x-gateway-swarm = %q, want 'fallback-aggregator'", rec.Header().Get("x-gateway-swarm"))
+	}
+	if !strings.Contains(rec.Body.String(), "Direct aggregator answer for SQL") {
+		t.Fatalf("body must contain direct aggregator answer, got: %s", rec.Body.String())
+	}
+	logs, _ := mem.ListAudit(20, 0)
+	if len(logs) != 1 {
+		t.Fatalf("audit rows = %d, want 1 (fallback aggregator only)", len(logs))
+	}
+}
+
+// ---- Test 15: Collapsed short aggregation ("Sun") → rejected and degraded ----
+
+func TestSwarmAggregatorCollapsedFallback(t *testing.T) {
+	longA := "天空呈现蓝色主要是因为瑞利散射现象。太阳光由不同波长的可见光组成，其中蓝光和紫光波长较短，穿过地球大气层时更容易被氮气和氧气分子向各个方向散射，因此我们抬头看到的天空主要是蓝色的。"
+	longB := "白天晴朗的天空看起来是蓝色的，源于大气分子对太阳光的瑞利散射效应。短波长的蓝光散射强度远高于长波长的红光，散射后的蓝光布满整个天穹；而人眼对紫光不敏感，所以最终呈现出蓝色。"
+	handler := &swarmUpstreamHandler{
+		calls: map[string]int{},
+		perModel: map[string]string{
+			"prop-a":    swarmChatResponse(longA, 120),
+			"prop-b":    swarmChatResponse(longB, 130),
+			"agg-model": swarmChatResponse("Sun", 30),
+		},
+	}
+	up := httptest.NewServer(handler)
+	defer up.Close()
+	gw, mem := swarmTestGateway(t, up.URL+"/v1")
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"swarm","messages":[{"role":"user","content":"天空为什么是蓝色的？"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-portal-test")
+	rec := httptest.NewRecorder()
+	gw.HandleChat(rec, req)
+
+	if rec.Code != 200 {
+		t.Fatalf("status %d, want 200, body: %s", rec.Code, rec.Body.String())
+	}
+	// Must NOT return the collapsed "Sun" answer; must degrade to a valid proposal.
+	if strings.Contains(rec.Body.String(), `"content":"Sun"`) {
+		t.Fatalf("collapsed aggregator output 'Sun' must be rejected, got: %s", rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "瑞利散射") {
+		t.Fatalf("expected fallback to valid proposal containing 瑞利散射, got: %s", rec.Body.String())
+	}
+	// Aggregator request must NOT have consecutive user messages.
+	handler.mu.Lock()
+	aggReq := handler.lastReqBody["agg-model"]
+	handler.mu.Unlock()
+	msgs, _ := aggReq["messages"].([]interface{})
+	if len(msgs) != 1 {
+		t.Fatalf("aggregator messages len = %d, want 1 (merged into trailing user turn)", len(msgs))
+	}
+	// Audit rows: 2 proposers only (collapsed aggregator not audited as success).
+	logs, _ := mem.ListAudit(20, 0)
+	if len(logs) != 2 {
+		t.Fatalf("audit rows = %d, want 2", len(logs))
+	}
+}
+
+// ---- Test 16: Grace window early-stop cancels slow straggler without failure penalty ----
+
+func TestSwarmGraceWindowEarlyStop(t *testing.T) {
+	origGrace := swarmGraceWindow
+	swarmGraceWindow = 60 * time.Millisecond
+	defer func() { swarmGraceWindow = origGrace }()
+
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]interface{}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		model, _ := req["model"].(string)
+		if model == "prop-b" {
+			select {
+			case <-time.After(2 * time.Second):
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte(swarmChatResponse("Fast answer from "+model, 90)))
+	}))
+	defer up.Close()
+	gw, mem := swarmTestGateway(t, up.URL+"/v1")
+
+	start := time.Now()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"swarm","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer sk-portal-test")
+	rec := httptest.NewRecorder()
+	gw.HandleChat(rec, req)
+	elapsed := time.Since(start)
+
+	if rec.Code != 200 {
+		t.Fatalf("status %d, want 200, body: %s", rec.Code, rec.Body.String())
+	}
+	if elapsed > 1*time.Second {
+		t.Fatalf("grace window should have returned quickly, took %v", elapsed)
+	}
+	if !strings.Contains(rec.Body.String(), "Fast answer from prop-a") {
+		t.Fatalf("expected fast proposal answer, got: %s", rec.Body.String())
+	}
+	// Give the cancelled goroutine a moment to exit and verify prop-b was NOT penalized.
+	time.Sleep(30 * time.Millisecond)
+	m, _ := mem.GetMetrics("r-prop-b")
+	if m.FailureCount != 0 {
+		t.Fatalf("cancelled slow proposer must not be penalized, FailureCount = %d", m.FailureCount)
+	}
+}
+
+// ---- Test 17: SSE spec compliance + Admin race & maxProposers validation ----
+
+func TestSwarmSSESpecAndAdminBounds(t *testing.T) {
+	sse := string(swarmSynthesizeSSE([]byte(swarmChatResponse("hello", 50)), "swarm", 10, 40, 50))
+	if !strings.HasSuffix(sse, "data: [DONE]\n\n") {
+		t.Fatalf("SSE must end with double newline after [DONE], got %q", sse)
+	}
+	if !strings.Contains(sse, `"role":"assistant"`) {
+		t.Fatalf("SSE content chunk must include role=assistant, got %s", sse)
+	}
+	if !strings.Contains(sse, `"model":"swarm"`) {
+		t.Fatalf("SSE chunks must include displayModel, got %s", sse)
+	}
+
+	gw, _ := swarmTestGateway(t, "http://example.invalid/v1")
+	// Out-of-bounds swarmMaxProposers → 400.
+	req := httptest.NewRequest(http.MethodPost, "/api/gateway/aliases",
+		strings.NewReader(`{"alias":"bad-max","targetModels":["prop-a"],"mode":"race","swarmMaxProposers":0}`))
+	rec := httptest.NewRecorder()
+	gw.handleAliases(rec, req)
+	if rec.Code != 400 {
+		t.Fatalf("swarmMaxProposers=0: status %d, want 400", rec.Code)
+	}
+
+	// Valid mode=race without aggregatorModels → 200.
+	req2 := httptest.NewRequest(http.MethodPost, "/api/gateway/aliases",
+		strings.NewReader(`{"alias":"fast-race","targetModels":["prop-a","prop-b"],"mode":"race"}`))
+	rec2 := httptest.NewRecorder()
+	gw.handleAliases(rec2, req2)
+	if rec2.Code != 200 {
+		t.Fatalf("mode=race: status %d, want 200, body: %s", rec2.Code, rec2.Body.String())
 	}
 }
