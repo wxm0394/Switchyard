@@ -72,6 +72,8 @@ func (g *Gateway) RegisterAdmin(mux *http.ServeMux, guard AdminGuardConfig) {
 	mux.HandleFunc("/api/gateway/onboard", admin(g.handleOnboard))
 	mux.HandleFunc("/api/gateway/cooldown-probe/run", admin(g.handleCooldownProbeRun))
 	mux.HandleFunc("/api/gateway/quota-forecast", admin(g.handleQuotaForecast))
+	mux.HandleFunc("/api/gateway/mcp/servers", admin(g.handleMCPServers))
+	mux.HandleFunc("/api/gateway/mcp/servers/", admin(g.handleMCPServerByID))
 }
 
 func readBody(r *http.Request) map[string]interface{} {

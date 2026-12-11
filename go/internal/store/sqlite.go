@@ -480,3 +480,61 @@ func (s *SQLiteStore) ClearAudit() error {
 	_, err := s.db.Exec(`DELETE FROM audit_logs`)
 	return err
 }
+
+func (s *SQLiteStore) ListMCPServers() ([]MCPServer, error) {
+	rows, err := s.db.Query(`SELECT id, name, url, headers_encrypted, tool_prefix, enabled, timeout_ms, created_at, updated_at FROM mcp_servers ORDER BY created_at ASC, id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []MCPServer{}
+	for rows.Next() {
+		var srv MCPServer
+		var enabled int
+		if err := rows.Scan(&srv.ID, &srv.Name, &srv.URL, &srv.HeadersEncrypted, &srv.ToolPrefix, &enabled, &srv.TimeoutMs, &srv.CreatedAt, &srv.UpdatedAt); err != nil {
+			return nil, err
+		}
+		srv.Enabled = intToBool(enabled)
+		out = append(out, srv)
+	}
+	return out, rows.Err()
+}
+
+func (s *SQLiteStore) GetMCPServer(id string) (*MCPServer, error) {
+	var srv MCPServer
+	var enabled int
+	err := s.db.QueryRow(`SELECT id, name, url, headers_encrypted, tool_prefix, enabled, timeout_ms, created_at, updated_at FROM mcp_servers WHERE id=?`, id).
+		Scan(&srv.ID, &srv.Name, &srv.URL, &srv.HeadersEncrypted, &srv.ToolPrefix, &enabled, &srv.TimeoutMs, &srv.CreatedAt, &srv.UpdatedAt)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	srv.Enabled = intToBool(enabled)
+	return &srv, nil
+}
+
+func (s *SQLiteStore) UpsertMCPServer(srv MCPServer) error {
+	now := time.Now().UTC().Format(time.RFC3339)
+	if srv.CreatedAt == "" {
+		srv.CreatedAt = now
+	}
+	if srv.UpdatedAt == "" {
+		srv.UpdatedAt = now
+	}
+	if srv.TimeoutMs <= 0 {
+		srv.TimeoutMs = 15000
+	}
+	_, err := s.db.Exec(`INSERT INTO mcp_servers (id, name, url, headers_encrypted, tool_prefix, enabled, timeout_ms, created_at, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET name=excluded.name, url=excluded.url, headers_encrypted=excluded.headers_encrypted,
+		tool_prefix=excluded.tool_prefix, enabled=excluded.enabled, timeout_ms=excluded.timeout_ms, updated_at=excluded.updated_at`,
+		srv.ID, srv.Name, srv.URL, srv.HeadersEncrypted, srv.ToolPrefix, boolToInt(srv.Enabled), srv.TimeoutMs, srv.CreatedAt, srv.UpdatedAt)
+	return err
+}
+
+func (s *SQLiteStore) DeleteMCPServer(id string) error {
+	_, err := s.db.Exec(`DELETE FROM mcp_servers WHERE id=?`, id)
+	return err
+}
