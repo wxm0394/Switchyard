@@ -249,7 +249,7 @@ func (g *Gateway) swarmCallOne(ctx context.Context, cand scheduler.Candidate, re
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+key)
 	g.keyPacer().RecordDispatch(cand.Key.ID, cand.Key.RPMLimit, time.Now())
-	client := &http.Client{}
+	client := &http.Client{Transport: sharedUpstreamTransport}
 	resp, err := client.Do(req)
 	if err == nil && resp != nil {
 		g.ObserveUpstreamRateLimitHeaders(cand.Key.ID, resp.Header)

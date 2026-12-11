@@ -157,6 +157,7 @@ type AuditRow struct {
 	CostUSD         *float64
 	UsageSource     string
 	LatencyMs       int
+	TTFTMs          *int
 	StatusCode      int
 	ValidatorResult string
 	PreviewPrompt   string
