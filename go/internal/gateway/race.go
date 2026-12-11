@@ -26,10 +26,22 @@ func newRaceGroupID() string {
 }
 
 // serveRace handles a request that resolved to a race-mode alias.
-// It fans out in parallel to up to maxRacers healthy candidates and returns
-// the first response that passes validator.Validate, immediately cancelling
-// all remaining in-flight sibling calls without penalising them as failures.
+//
+// Execution modes controlled by alias.RaceHedgeDelayMs:
+//   - 0 (default): parallel race — launches all selected racers at once and
+//     returns the first validator-passing response, cancelling slower siblings.
+//   - >0 (staggered hedge): launches the first candidate immediately and only
+//     launches the next candidate if the in-flight attempt fails fast or
+//     exceeds RaceHedgeDelayMs without a valid response, cutting RPM fan-out
+//     amplification on thin pools while still hedging tail latency.
+//
+// Candidate selection deduplicates by ProviderKeyID when multiple keys are
+// available so one request never hammers the same upstream key in parallel.
+// If all racers fail (or none are healthy) and alias.AggregatorModels is
+// configured, serveRace degrades to calling an aggregator directly with the
+// original prompt (x-gateway-race: fallback-aggregator) before returning 503.
 func (g *Gateway) serveRace(w http.ResponseWriter, r *http.Request, raw map[string]interface{}, bodyBytes []byte, token *store.ClientToken, displayModel string, cls scheduler.Classification, alias store.Alias, routes []scheduler.Route, keys map[string]scheduler.ProviderKey, cfg scheduler.SchedulerConfig) {
+	start := time.Now()
 	groupID := newRaceGroupID()
 	w.Header().Set("x-gateway-race", "on")
 
@@ -38,19 +50,6 @@ func (g *Gateway) serveRace(w http.ResponseWriter, r *http.Request, raw map[stri
 		if rt.Enabled && rt.RouteState != "disabled" {
 			enabledRoutes = append(enabledRoutes, rt)
 		}
-	}
-
-	maxRacers := alias.SwarmMaxProposers
-	if maxRacers <= 0 {
-		maxRacers = raceDefaultMaxRacers
-	}
-	cands, _ := g.selectCandidates(cls, "", alias.TargetModels, enabledRoutes, keys, cfg)
-	if len(cands) > maxRacers {
-		cands = cands[:maxRacers]
-	}
-	if len(cands) == 0 {
-		g.chatError(w, "openai", 503, fmt.Sprintf("没有可用或健康的候选模型。当前任务需求: [%s], 私密需求: [%v], 需要图片支持: [%s]。请在控制台添加对应可用模型或检查 API Key 状态。", cls.TaskType, cls.IsPrivate, swarmImgLabel(cls)), "no_healthy_route", "no_route_available")
-		return
 	}
 
 	raceBody, err := swarmDirectBody(bodyBytes)
@@ -66,78 +65,151 @@ func (g *Gateway) serveRace(w http.ResponseWriter, r *http.Request, raw map[stri
 		}
 	}
 
-	raceCtx, cancel := context.WithTimeout(r.Context(), swarmProposalDeadline)
-	defer cancel()
-
-	resultCh := make(chan swarmSubCall, len(cands))
-	var wg sync.WaitGroup
-
-	for _, cand := range cands {
-		wg.Add(1)
-		go func(c scheduler.Candidate) {
-			defer wg.Done()
-			if c.Route.CircuitState == "half_open" {
-				if !g.acquireHalfOpen(c.Route.ID) {
-					return
-				}
-				defer g.releaseHalfOpen(c.Route.ID)
-			}
-			tier := upstream.TimeoutTierFor(c.Route.ID, c.Route.Name, c.Route.ModelID, c.Route.UpstreamModel, c.Route.BaseURL, c.Route.TaskRole, false)
-			timeoutMs := tier.TimeoutMs
-			if maxMs := int(swarmProposalDeadline.Milliseconds()); maxMs > 0 && maxMs < timeoutMs {
-				timeoutMs = maxMs
-			}
-			callStart := time.Now()
-			status, respBody, usage, upstreamErr := g.swarmCallOne(raceCtx, c, raceBody, timeoutMs)
-			latencyMs := int(time.Since(callStart).Milliseconds())
-			// Cancelled because another racer already won or the client
-			// disconnected: never penalise a cancelled healthy sibling.
-			if errors.Is(raceCtx.Err(), context.Canceled) {
-				return
-			}
-			if upstreamErr != nil {
-				g.applyFailure(c, upstreamErr, status, latencyMs)
-				g.observe(c, scheduler.SizeClassOf(cls.EstimatedTokens), string(upstreamErr.Category), time.Since(callStart), false)
-				return
-			}
-			vr := validator.Validate(respBody, nil, rfType)
-			if !vr.Valid {
-				_ = g.Store.RecordFailure(c.Route.ID, c.Key.ID, vr.Code, vr.Reason, latencyMs, false)
-				g.observe(c, scheduler.SizeClassOf(cls.EstimatedTokens), "validator_fail", time.Since(callStart), false)
-				return
-			}
-			pT, cT, tot := swarmUsageFromBody(respBody)
-			if usage <= 0 {
-				usage = tot
-			}
-			resultCh <- swarmSubCall{
-				cand:          c,
-				status:        status,
-				body:          respBody,
-				usage:         usage,
-				promptTok:     pT,
-				completionTok: cT,
-				latencyMs:     latencyMs,
-				role:          fmt.Sprintf("race:winner:%s (200)", c.Route.ModelID),
-				valid:         true,
-			}
-		}(cand)
+	maxRacers := alias.SwarmMaxProposers
+	if maxRacers <= 0 {
+		maxRacers = raceDefaultMaxRacers
 	}
-
-	go func() {
-		wg.Wait()
-		close(resultCh)
-	}()
+	cands, _ := g.selectCandidates(cls, "", alias.TargetModels, enabledRoutes, keys, cfg)
+	cands = dedupCandidatesByKey(cands, maxRacers)
 
 	var winner *swarmSubCall
-	select {
-	case res, ok := <-resultCh:
-		if ok && res.valid {
-			winner = &res
-			// Cancel all slower in-flight racers immediately.
-			cancel()
+	if len(cands) > 0 {
+		raceCtx, cancel := context.WithTimeout(r.Context(), swarmProposalDeadline)
+		defer cancel()
+
+		resultCh := make(chan swarmSubCall, len(cands))
+		var wg sync.WaitGroup
+
+		launch := func(c scheduler.Candidate) {
+			wg.Add(1)
+			go func(cand scheduler.Candidate) {
+				defer wg.Done()
+				if cand.Route.CircuitState == "half_open" {
+					if !g.acquireHalfOpen(cand.Route.ID) {
+						resultCh <- swarmSubCall{cand: cand, valid: false}
+						return
+					}
+					defer g.releaseHalfOpen(cand.Route.ID)
+				}
+				tier := upstream.TimeoutTierFor(cand.Route.ID, cand.Route.Name, cand.Route.ModelID, cand.Route.UpstreamModel, cand.Route.BaseURL, cand.Route.TaskRole, false)
+				timeoutMs := tier.TimeoutMs
+				if maxMs := int(swarmProposalDeadline.Milliseconds()); maxMs > 0 && maxMs < timeoutMs {
+					timeoutMs = maxMs
+				}
+				callStart := time.Now()
+				status, respBody, usage, upstreamErr := g.swarmCallOne(raceCtx, cand, raceBody, timeoutMs)
+				latencyMs := int(time.Since(callStart).Milliseconds())
+				// Cancelled because another racer already won or the client
+				// disconnected: never penalise a cancelled healthy sibling.
+				if errors.Is(raceCtx.Err(), context.Canceled) {
+					return
+				}
+				if upstreamErr != nil {
+					g.applyFailure(cand, upstreamErr, status, latencyMs)
+					g.observe(cand, scheduler.SizeClassOf(cls.EstimatedTokens), string(upstreamErr.Category), time.Since(callStart), false)
+					resultCh <- swarmSubCall{cand: cand, valid: false}
+					return
+				}
+				vr := validator.Validate(respBody, nil, rfType)
+				if !vr.Valid {
+					_ = g.Store.RecordFailure(cand.Route.ID, cand.Key.ID, vr.Code, vr.Reason, latencyMs, false)
+					g.observe(cand, scheduler.SizeClassOf(cls.EstimatedTokens), "validator_fail", time.Since(callStart), false)
+					resultCh <- swarmSubCall{cand: cand, valid: false}
+					return
+				}
+				pT, cT, tot := swarmUsageFromBody(respBody)
+				if usage <= 0 {
+					usage = tot
+				}
+				resultCh <- swarmSubCall{
+					cand:          cand,
+					status:        status,
+					body:          respBody,
+					usage:         usage,
+					promptTok:     pT,
+					completionTok: cT,
+					latencyMs:     latencyMs,
+					role:          fmt.Sprintf("race:winner:%s (200)", cand.Route.ModelID),
+					valid:         true,
+				}
+			}(c)
 		}
-	case <-raceCtx.Done():
+
+		hedgeDelay := time.Duration(alias.RaceHedgeDelayMs) * time.Millisecond
+		nextIdx := 0
+		if hedgeDelay <= 0 {
+			// Parallel race: launch all candidates immediately.
+			for nextIdx < len(cands) {
+				launch(cands[nextIdx])
+				nextIdx++
+			}
+		} else {
+			// Staggered hedge: start with candidate 0 only.
+			launch(cands[0])
+			nextIdx = 1
+		}
+
+		var hedgeTimer *time.Timer
+		var hedgeCh <-chan time.Time
+		resetHedgeTimer := func() {
+			if hedgeTimer != nil {
+				if !hedgeTimer.Stop() {
+					select {
+					case <-hedgeTimer.C:
+					default:
+					}
+				}
+			}
+			if hedgeDelay > 0 && nextIdx < len(cands) {
+				hedgeTimer = time.NewTimer(hedgeDelay)
+				hedgeCh = hedgeTimer.C
+			} else {
+				hedgeCh = nil
+			}
+		}
+		resetHedgeTimer()
+
+		completed := 0
+	raceLoop:
+		for completed < len(cands) {
+			select {
+			case res := <-resultCh:
+				completed++
+				if res.valid {
+					rCopy := res
+					winner = &rCopy
+					cancel()
+					break raceLoop
+				}
+				// Fast failure during staggered hedge: launch the next
+				// candidate immediately without waiting for hedgeDelay.
+				if nextIdx < len(cands) {
+					launch(cands[nextIdx])
+					nextIdx++
+					resetHedgeTimer()
+				}
+			case <-hedgeCh:
+				if nextIdx < len(cands) {
+					launch(cands[nextIdx])
+					nextIdx++
+					resetHedgeTimer()
+				}
+			case <-raceCtx.Done():
+				break raceLoop
+			}
+		}
+		if hedgeTimer != nil {
+			hedgeTimer.Stop()
+		}
+		cancel()
+	}
+
+	// Fallback to aggregatorModels when all racers failed (or pool was empty).
+	if winner == nil && len(alias.AggregatorModels) > 0 {
+		if aggRes := g.trySwarmAggregators(r.Context(), alias, raceBody, nil, "race:fallback-aggregator", rfType, cls, enabledRoutes, keys, cfg, start); aggRes != nil {
+			winner = aggRes
+			w.Header().Set("x-gateway-race", "fallback-aggregator")
+		}
 	}
 
 	if winner == nil {

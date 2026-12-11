@@ -80,7 +80,8 @@ CREATE TABLE IF NOT EXISTS model_aliases (
   id TEXT PRIMARY KEY, alias TEXT NOT NULL UNIQUE, target_models_json TEXT NOT NULL,
   description TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')),
   mode TEXT NOT NULL DEFAULT 'single', aggregator_models_json TEXT,
-  swarm_max_proposers INTEGER NOT NULL DEFAULT 5);
+  swarm_max_proposers INTEGER NOT NULL DEFAULT 5,
+  race_hedge_delay_ms INTEGER NOT NULL DEFAULT 0);
 `
 
 const migrations = `
@@ -97,6 +98,7 @@ ALTER TABLE audit_logs ADD COLUMN swarm_group_id TEXT;
 ALTER TABLE model_aliases ADD COLUMN mode TEXT NOT NULL DEFAULT 'single';
 ALTER TABLE model_aliases ADD COLUMN aggregator_models_json TEXT;
 ALTER TABLE model_aliases ADD COLUMN swarm_max_proposers INTEGER NOT NULL DEFAULT 5;
+ALTER TABLE model_aliases ADD COLUMN race_hedge_delay_ms INTEGER NOT NULL DEFAULT 0;
 `
 
 type Alias struct {
@@ -108,6 +110,7 @@ type Alias struct {
 	Mode              string
 	AggregatorModels  []string
 	SwarmMaxProposers int
+	RaceHedgeDelayMs  int
 }
 
 // KaggleState mirrors the kaggle_refresh_state table (Node db.ts).
