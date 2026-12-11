@@ -70,6 +70,7 @@ func (g *Gateway) serveRace(w http.ResponseWriter, r *http.Request, raw map[stri
 		maxRacers = raceDefaultMaxRacers
 	}
 	cands, _ := g.selectCandidates(cls, "", alias.TargetModels, enabledRoutes, keys, cfg)
+	cands = g.filterUnpacedCandidates(cands, time.Now())
 	cands = dedupCandidatesByKey(cands, maxRacers)
 
 	var winner *swarmSubCall
@@ -247,6 +248,7 @@ func (g *Gateway) serveRace(w http.ResponseWriter, r *http.Request, raw map[stri
 	_ = g.Store.RecordSuccess(winner.cand.Route.ID, winner.cand.Key.ID, billed, 0, winner.latencyMs)
 	g.observe(winner.cand, scheduler.SizeClassOf(cls.EstimatedTokens), "ok", time.Duration(winner.latencyMs)*time.Millisecond, false)
 	_ = g.Store.ResetKey429(winner.cand.Key.ID)
+	g.keyPacer().RecordSuccess(winner.cand.Key.ID)
 	_ = g.Store.IncrementTokenUsage(token.ID, billed)
 
 	respBody := winner.body

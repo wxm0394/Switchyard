@@ -118,6 +118,7 @@ func (g *Gateway) ObserveUpstreamRateLimitHeaders(keyID string, h http.Header) {
 	}
 	g.headerQuotas[keyID] = obs
 	g.forecastMu.Unlock()
+	g.keyPacer().ObserveHeaderRemaining(keyID, remReq, resetRaw, now)
 }
 
 // ComputeQuotaForecasts aggregates header observations, local quota counters,

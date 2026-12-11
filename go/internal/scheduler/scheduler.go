@@ -26,6 +26,7 @@ type ProviderKey struct {
 	KeyState       string // healthy|cooldown|exhausted|disabled|unconfigured
 	CooldownUntil  string
 	Consecutive429 int
+	RPMLimit       int
 	BaseURL        string
 	AccountNotes   string
 	AppealURL      string

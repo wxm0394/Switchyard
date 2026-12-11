@@ -87,7 +87,7 @@ func readBody(r *http.Request) map[string]interface{} {
 func safeKey(k scheduler.ProviderKey) map[string]interface{} {
 	return map[string]interface{}{
 		"id": k.ID, "name": k.Name, "providerType": k.ProviderType, "keyMask": k.KeyMask,
-		"keyState": k.KeyState, "cooldownUntil": nullOr(k.CooldownUntil), "consecutive429": k.Consecutive429,
+		"keyState": k.KeyState, "cooldownUntil": nullOr(k.CooldownUntil), "consecutive429": k.Consecutive429, "rpmLimit": k.RPMLimit,
 		"accountNotes": k.AccountNotes, "appealUrl": k.AppealURL, "baseUrl": k.BaseURL, "createdAt": k.CreatedAt,
 	}
 }
@@ -176,6 +176,7 @@ func (g *Gateway) handleOverview(w http.ResponseWriter, r *http.Request) {
 		quota, _ := g.Store.GetQuota(k.ID)
 		m := safeKey(k)
 		m["counters"] = quota
+		m["pacing"] = g.keyPacer().Snapshot(k.ID, k.RPMLimit, time.Now())
 		keysOut = append(keysOut, m)
 	}
 	tokens, _ := g.Store.ListTokens()
@@ -320,7 +321,16 @@ func (g *Gateway) handleKeys(w http.ResponseWriter, r *http.Request) {
 	if pt == "" {
 		pt = "openai-compatible"
 	}
-	k := scheduler.ProviderKey{ID: id, Name: strings.TrimSpace(name), ProviderType: pt, EncryptedKey: enc, KeyMask: cryptoMask(strings.TrimSpace(rawKey)), KeyState: "healthy", BaseURL: stringVal(body["baseUrl"])}
+	rpmLimit := 0
+	if v, ok := body["rpmLimit"].(float64); ok {
+		r := int(v)
+		if r < 0 || r > 10000 {
+			writeJSON(w, 400, map[string]interface{}{"error": "rpmLimit 必须在 0 到 10000 之间"})
+			return
+		}
+		rpmLimit = r
+	}
+	k := scheduler.ProviderKey{ID: id, Name: strings.TrimSpace(name), ProviderType: pt, EncryptedKey: enc, KeyMask: cryptoMask(strings.TrimSpace(rawKey)), KeyState: "healthy", RPMLimit: rpmLimit, BaseURL: stringVal(body["baseUrl"])}
 	if strings.TrimSpace(rawKey) == "" {
 		k.KeyState = "unconfigured"
 	}
@@ -339,6 +349,7 @@ func (g *Gateway) handleKeyByID(w http.ResponseWriter, r *http.Request) {
 	if strings.HasSuffix(id, "/reset") && r.Method == http.MethodPost {
 		realID := strings.TrimSuffix(id, "/reset")
 		_ = g.Store.UpdateKeyState(realID, "healthy", "", false)
+		g.keyPacer().Reset(realID)
 		writeJSON(w, 200, map[string]interface{}{"ok": true, "message": "Provider key reset to healthy state"})
 		return
 	}
@@ -365,6 +376,14 @@ func (g *Gateway) handleKeyByID(w http.ResponseWriter, r *http.Request) {
 		}
 		if v, ok := body["baseUrl"].(string); ok {
 			found.BaseURL = v
+		}
+		if v, ok := body["rpmLimit"].(float64); ok {
+			r := int(v)
+			if r < 0 || r > 10000 {
+				writeJSON(w, 400, map[string]interface{}{"error": "rpmLimit 必须在 0 到 10000 之间"})
+				return
+			}
+			found.RPMLimit = r
 		}
 		if v, ok := body["rawApiKey"].(string); ok && strings.TrimSpace(v) != "" {
 			if g.Cfg.MasterKey == nil {

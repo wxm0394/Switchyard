@@ -48,7 +48,7 @@ func (s *SQLiteStore) ListRoutes() ([]scheduler.Route, error) {
 }
 
 func (s *SQLiteStore) ListKeys() ([]scheduler.ProviderKey, error) {
-	rows, err := s.db.Query(`SELECT id, name, provider_type, encrypted_key, key_mask, key_state, cooldown_until, consecutive_429, base_url FROM provider_keys ORDER BY created_at`)
+	rows, err := s.db.Query(`SELECT id, name, provider_type, encrypted_key, key_mask, key_state, cooldown_until, consecutive_429, rpm_limit, base_url FROM provider_keys ORDER BY created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -57,7 +57,7 @@ func (s *SQLiteStore) ListKeys() ([]scheduler.ProviderKey, error) {
 	for rows.Next() {
 		var k scheduler.ProviderKey
 		var co sql.NullString
-		if err := rows.Scan(&k.ID, &k.Name, &k.ProviderType, &k.EncryptedKey, &k.KeyMask, &k.KeyState, &co, &k.Consecutive429, &k.BaseURL); err != nil {
+		if err := rows.Scan(&k.ID, &k.Name, &k.ProviderType, &k.EncryptedKey, &k.KeyMask, &k.KeyState, &co, &k.Consecutive429, &k.RPMLimit, &k.BaseURL); err != nil {
 			return nil, err
 		}
 		k.CooldownUntil = co.String
@@ -363,7 +363,7 @@ func (s *SQLiteStore) ListAudit(limit, offset int) ([]AuditRow, error) {
 }
 
 func (s *SQLiteStore) UpsertKey(k scheduler.ProviderKey) error {
-	_, err := s.db.Exec(`INSERT INTO provider_keys (id, name, provider_type, encrypted_key, key_mask, key_state, cooldown_until, consecutive_429, base_url, created_at) VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, provider_type=excluded.provider_type, encrypted_key=excluded.encrypted_key, key_mask=excluded.key_mask, key_state=excluded.key_state, base_url=excluded.base_url`, k.ID, k.Name, k.ProviderType, k.EncryptedKey, k.KeyMask, k.KeyState, nullString(k.CooldownUntil), k.Consecutive429, k.BaseURL, time.Now().Format(time.RFC3339))
+	_, err := s.db.Exec(`INSERT INTO provider_keys (id, name, provider_type, encrypted_key, key_mask, key_state, cooldown_until, consecutive_429, rpm_limit, base_url, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name, provider_type=excluded.provider_type, encrypted_key=excluded.encrypted_key, key_mask=excluded.key_mask, key_state=excluded.key_state, rpm_limit=excluded.rpm_limit, base_url=excluded.base_url`, k.ID, k.Name, k.ProviderType, k.EncryptedKey, k.KeyMask, k.KeyState, nullString(k.CooldownUntil), k.Consecutive429, k.RPMLimit, k.BaseURL, time.Now().Format(time.RFC3339))
 	return err
 }
 func (s *SQLiteStore) DeleteKey(id string) error {

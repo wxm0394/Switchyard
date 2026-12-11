@@ -21,6 +21,7 @@ CREATE TABLE IF NOT EXISTS provider_keys (
   encrypted_key TEXT NOT NULL, key_mask TEXT NOT NULL,
   key_state TEXT NOT NULL DEFAULT 'healthy', cooldown_until TEXT,
   consecutive_429 INTEGER NOT NULL DEFAULT 0,
+  rpm_limit INTEGER NOT NULL DEFAULT 0,
   account_notes TEXT NOT NULL DEFAULT '', appeal_url TEXT NOT NULL DEFAULT '',
   base_url TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS kaggle_refresh_state (
@@ -99,6 +100,7 @@ ALTER TABLE model_aliases ADD COLUMN mode TEXT NOT NULL DEFAULT 'single';
 ALTER TABLE model_aliases ADD COLUMN aggregator_models_json TEXT;
 ALTER TABLE model_aliases ADD COLUMN swarm_max_proposers INTEGER NOT NULL DEFAULT 5;
 ALTER TABLE model_aliases ADD COLUMN race_hedge_delay_ms INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE provider_keys ADD COLUMN rpm_limit INTEGER NOT NULL DEFAULT 0;
 `
 
 type Alias struct {
