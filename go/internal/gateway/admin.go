@@ -704,8 +704,8 @@ func (g *Gateway) handleAliases(w http.ResponseWriter, r *http.Request) {
 		if mode == "" {
 			mode = "single"
 		}
-		if mode != "single" && mode != "swarm" {
-			writeJSON(w, 400, map[string]interface{}{"error": "mode 只能是 single 或 swarm"})
+		if mode != "single" && mode != "swarm" && mode != "race" {
+			writeJSON(w, 400, map[string]interface{}{"error": "mode 只能是 single、swarm 或 race"})
 			return
 		}
 		var aggregators []string
@@ -721,8 +721,16 @@ func (g *Gateway) handleAliases(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		maxProposers := 5
+		if mode == "race" {
+			maxProposers = raceDefaultMaxRacers
+		}
 		if v, ok := body["swarmMaxProposers"].(float64); ok {
-			maxProposers = int(v)
+			m := int(v)
+			if m < 1 || m > 10 {
+				writeJSON(w, 400, map[string]interface{}{"error": "swarmMaxProposers 必须在 1 到 10 之间"})
+				return
+			}
+			maxProposers = m
 		}
 		a := store.Alias{ID: id, Alias: strings.TrimSpace(alias), TargetModels: targets, Description: stringVal(body["description"]), CreatedAt: time.Now().Format(time.RFC3339), Mode: mode, AggregatorModels: aggregators, SwarmMaxProposers: maxProposers}
 		_ = g.Store.UpsertAlias(a)
@@ -772,8 +780,8 @@ func (g *Gateway) handleAliasByID(w http.ResponseWriter, r *http.Request) {
 			found.TargetModels = targets
 		}
 		if v, ok := body["mode"].(string); ok {
-			if v != "single" && v != "swarm" {
-				writeJSON(w, 400, map[string]interface{}{"error": "mode 只能是 single 或 swarm"})
+			if v != "single" && v != "swarm" && v != "race" {
+				writeJSON(w, 400, map[string]interface{}{"error": "mode 只能是 single、swarm 或 race"})
 				return
 			}
 			found.Mode = v
@@ -788,7 +796,12 @@ func (g *Gateway) handleAliasByID(w http.ResponseWriter, r *http.Request) {
 			found.AggregatorModels = aggregators
 		}
 		if v, ok := body["swarmMaxProposers"].(float64); ok {
-			found.SwarmMaxProposers = int(v)
+			m := int(v)
+			if m < 1 || m > 10 {
+				writeJSON(w, 400, map[string]interface{}{"error": "swarmMaxProposers 必须在 1 到 10 之间"})
+				return
+			}
+			found.SwarmMaxProposers = m
 		}
 		if found.Mode == "swarm" && len(found.AggregatorModels) == 0 {
 			writeJSON(w, 400, map[string]interface{}{"error": "mode=swarm 时 aggregatorModels 必须非空"})

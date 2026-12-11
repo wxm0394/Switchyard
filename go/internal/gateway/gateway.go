@@ -746,30 +746,30 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 			}
 		}
 	}
-	// Swarm alias mode: when the resolved alias is a swarm-mode alias
-	// and no bypass condition applies, fan out to proposers in parallel
-	// and aggregate. Bypass conditions (fall back to single-route):
-	//   - tools present (swarm cannot reason over tool calls)
-	//   - vision/images (proposers may not all be vision-capable)
-	//   - Anthropic format (swarm returns OpenAI-format JSON)
-	//   - pin header (explicit pin wins over swarm)
-	//   - act pool (Plan/Act is a single-route concern)
-	if resolvedAlias != nil && resolvedAlias.Mode == "swarm" {
-		// A swarm-mode alias was resolved but a bypass condition applies.
-		// Fall back to the single-route path and mark the reason in a
-		// response header so callers can tell swarm was skipped. Pin and
-		// act-pool bypasses do not set the header (they are not swarm
-		// capability limits, just explicit routing choices).
+	// Swarm & Race alias modes: when the resolved alias uses parallel
+	// execution (mode=swarm or mode=race) and no capability bypass applies,
+	// dispatch to serveSwarm or serveRace. Bypass conditions (fall back to
+	// single-route):
+	//   - tools present (parallel modes do not run tool-rescue/args)
+	//   - vision/images (candidates may not all be vision-capable)
+	//   - Anthropic format (parallel modes return OpenAI-format JSON)
+	// Note: explicitPin != "" and actPool == true never populate resolvedAlias.
+	if resolvedAlias != nil && (resolvedAlias.Mode == "swarm" || resolvedAlias.Mode == "race") {
+		hdrName := "x-gateway-" + resolvedAlias.Mode
 		if toolsLen > 0 {
-			w.Header().Set("x-gateway-swarm", "bypass-tools")
+			w.Header().Set(hdrName, "bypass-tools")
 		} else if cls.HasImage {
-			w.Header().Set("x-gateway-swarm", "bypass-vision")
+			w.Header().Set(hdrName, "bypass-vision")
 		} else if format == "anthropic" {
-			w.Header().Set("x-gateway-swarm", "bypass-format")
-		}
-		if toolsLen == 0 && !cls.HasImage && format != "anthropic" &&
-			explicitPin == "" && !actPool {
-			g.serveSwarm(w, r, raw, bodyBytes, token, displayModel, cls, *resolvedAlias, enabledRoutes, keys, cfg)
+			w.Header().Set(hdrName, "bypass-format")
+		} else {
+			w.Header().Set("x-gateway-pool", requestedModel)
+			w.Header().Set("x-gateway-task-type", cls.TaskType)
+			if resolvedAlias.Mode == "race" {
+				g.serveRace(w, r, raw, bodyBytes, token, displayModel, cls, *resolvedAlias, enabledRoutes, keys, cfg)
+			} else {
+				g.serveSwarm(w, r, raw, bodyBytes, token, displayModel, cls, *resolvedAlias, enabledRoutes, keys, cfg)
+			}
 			return
 		}
 	}

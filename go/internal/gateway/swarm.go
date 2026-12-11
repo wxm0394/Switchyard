@@ -2,15 +2,19 @@ package gateway
 
 import (
 	"bytes"
+	"context"
+	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
-	"math/rand"
 	"net"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/wxm0394/Switchyard/internal/scheduler"
 	"github.com/wxm0394/Switchyard/internal/store"
@@ -19,13 +23,18 @@ import (
 )
 
 const (
-	swarmProposalTimeoutMs = 30000 // per-proposal timeout cap
-	swarmProposalDeadline  = 35 * time.Second
-	swarmTotalDeadline     = 120 * time.Second
+	swarmProposalTimeoutMs = 15000 // per-proposal timeout cap (15s)
 	swarmMaxTokensCap      = 8192
 )
 
-// swarmSubCall records the outcome of one proposer or aggregator call.
+// Package-level timeouts (var so tests can tighten them without sleeping).
+var (
+	swarmProposalDeadline = 18 * time.Second
+	swarmGraceWindow      = 2500 * time.Millisecond
+	swarmTotalDeadline    = 120 * time.Second
+)
+
+// swarmSubCall records the outcome of one proposer, aggregator, or racer call.
 type swarmSubCall struct {
 	cand          scheduler.Candidate
 	status        int
@@ -34,15 +43,30 @@ type swarmSubCall struct {
 	promptTok     int
 	completionTok int
 	latencyMs     int
-	role          string // "swarm:proposer:<model>" or "swarm:aggregator:<model>"
+	role          string // e.g. "swarm:proposer:<model> (200)"
 	valid         bool
 }
 
-// newSwarmGroupID generates a unique group ID for one swarm request.
+// newSwarmGroupID generates a cryptographically random group ID for one
+// swarm or race request.
 func newSwarmGroupID() string {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	return fmt.Sprintf("swarm-%x", b)
+}
+
+// swarmDirectBody builds a non-streaming request body from the client's
+// original body without modifying messages or max_tokens. Used when
+// degrading from 0 valid proposals directly to an aggregator, or in race mode.
+func swarmDirectBody(origBody []byte) ([]byte, error) {
+	reqBody := map[string]interface{}{}
+	if err := json.Unmarshal(origBody, &reqBody); err != nil {
+		return nil, err
+	}
+	reqBody["stream"] = false
+	delete(reqBody, "tools")
+	delete(reqBody, "tool_choice")
+	return json.Marshal(reqBody)
 }
 
 // swarmProposalBody builds the request body for one proposer call. It
@@ -69,8 +93,9 @@ func swarmProposalBody(origBody []byte, raw map[string]interface{}) ([]byte, err
 }
 
 // swarmAggregatorBody builds the aggregation request body: the original
-// messages plus a trailing user message that asks the aggregator to
-// synthesise a final answer from the proposals.
+// messages with the synthesis prompt merged into the trailing user turn
+// (when it is a plain-string user message) to avoid consecutive user turns
+// that many upstream chat templates handle poorly.
 func swarmAggregatorBody(origBody []byte, raw map[string]interface{}, proposals []string) ([]byte, error) {
 	reqBody := map[string]interface{}{}
 	if err := json.Unmarshal(origBody, &reqBody); err != nil {
@@ -80,7 +105,6 @@ func swarmAggregatorBody(origBody []byte, raw map[string]interface{}, proposals 
 	delete(reqBody, "tools")
 	delete(reqBody, "tool_choice")
 	// Keep the client's max_tokens as-is (do not set if absent).
-	// Build the synthesis prompt.
 	var parts []string
 	for i, p := range proposals {
 		parts = append(parts, fmt.Sprintf("--- 参考回答 %d ---\n%s", i+1, p))
@@ -88,17 +112,58 @@ func swarmAggregatorBody(origBody []byte, raw map[string]interface{}, proposals 
 	prompt := "以下是多个模型对上面问题的独立回答，仅供参考，其中可能有错误或遗漏：\n\n" +
 		strings.Join(parts, "\n\n") +
 		"\n\n请吸收其中正确的部分、纠正错误，给出你自己的最终答案。不要提及这些参考回答，不要解释你的综合过程，直接给出最终答案本身。"
-	// Append a user message with the synthesis prompt.
+
 	msgs, ok := reqBody["messages"].([]interface{})
 	if !ok {
 		msgs = []interface{}{}
 	}
-	msgs = append(msgs, map[string]interface{}{"role": "user", "content": prompt})
+	merged := false
+	if len(msgs) > 0 {
+		if last, ok := msgs[len(msgs)-1].(map[string]interface{}); ok && last["role"] == "user" {
+			if origContent, ok := last["content"].(string); ok {
+				cloned := make(map[string]interface{}, len(last))
+				for k, v := range last {
+					cloned[k] = v
+				}
+				cloned["content"] = origContent + "\n\n" + prompt
+				msgs[len(msgs)-1] = cloned
+				merged = true
+			}
+		}
+	}
+	if !merged {
+		msgs = append(msgs, map[string]interface{}{"role": "user", "content": prompt})
+	}
 	reqBody["messages"] = msgs
 	return json.Marshal(reqBody)
 }
 
-// swarmProposalTimeout computes the per-proposer timeout: min(tier timeout, 30s).
+// swarmAggregatorCollapsed detects degenerate short/truncated aggregations
+// (e.g. returning "Sun" when proposals are full multi-sentence explanations).
+// Short factual questions whose proposals are already short (< 60 runes median)
+// are never flagged.
+func swarmAggregatorCollapsed(aggContent string, proposals []string) bool {
+	if len(proposals) == 0 {
+		return false
+	}
+	lens := make([]int, 0, len(proposals))
+	for _, p := range proposals {
+		lens = append(lens, utf8.RuneCountInString(strings.TrimSpace(p)))
+	}
+	sort.Ints(lens)
+	minLen := lens[0]
+	medianLen := lens[len(lens)/2]
+	if medianLen < 60 {
+		return false
+	}
+	aggLen := utf8.RuneCountInString(strings.TrimSpace(aggContent))
+	if aggLen < 15 || float64(aggLen) < float64(minLen)*0.15 {
+		return true
+	}
+	return false
+}
+
+// swarmProposalTimeout computes the per-proposer timeout: min(tier timeout, 15s).
 func swarmProposalTimeout(cand scheduler.Candidate) int {
 	tier := upstream.TimeoutTierFor(cand.Route.ID, cand.Route.Name, cand.Route.ModelID, cand.Route.UpstreamModel, cand.Route.BaseURL, cand.Route.TaskRole, false)
 	if tier.TimeoutMs < swarmProposalTimeoutMs {
@@ -144,13 +209,19 @@ func swarmUsageFromBody(body []byte) (prompt, completion, total int) {
 	if json.Unmarshal(body, &parsed) != nil || parsed.Usage == nil {
 		return 0, 0, 0
 	}
-	return parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, parsed.Usage.TotalTokens
+	tot := parsed.Usage.TotalTokens
+	if tot <= 0 && (parsed.Usage.PromptTokens > 0 || parsed.Usage.CompletionTokens > 0) {
+		tot = parsed.Usage.PromptTokens + parsed.Usage.CompletionTokens
+	}
+	return parsed.Usage.PromptTokens, parsed.Usage.CompletionTokens, tot
 }
 
 // swarmCallOne executes a single upstream call with a custom request body
-// (not the client's original body). It mirrors callUpstream but uses the
-// provided bodyBytes instead of origBody, and always uses stream=false.
-func (g *Gateway) swarmCallOne(cand scheduler.Candidate, reqBodyBytes []byte, timeoutMs int) (int, []byte, int, *upstream.Error) {
+// and a cancellable context. Always uses stream=false. When ctx is cancelled
+// by the caller (e.g. grace window elapsed or race winner found), returns
+// (0, nil, 0, nil) with ctx.Err() != nil so callers do not penalize healthy
+// cancelled siblings as upstream failures.
+func (g *Gateway) swarmCallOne(ctx context.Context, cand scheduler.Candidate, reqBodyBytes []byte, timeoutMs int) (int, []byte, int, *upstream.Error) {
 	key, err := g.decrypt(cand.Key.EncryptedKey)
 	if err != nil {
 		return 0, nil, 0, &upstream.Error{Category: upstream.CategoryAuthInvalid, Message: "stored key could not be decrypted"}
@@ -165,15 +236,32 @@ func (g *Gateway) swarmCallOne(cand scheduler.Candidate, reqBodyBytes []byte, ti
 	if strings.HasSuffix(base, "/chat/completions") {
 		url = base
 	}
-	req, err := http.NewRequest("POST", url, bytes.NewReader(fwd))
+	if timeoutMs <= 0 {
+		timeoutMs = 1000
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutMs)*time.Millisecond)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(reqCtx, "POST", url, bytes.NewReader(fwd))
 	if err != nil {
 		return 0, nil, 0, &upstream.Error{Category: upstream.CategoryServerError, Message: err.Error()}
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer "+key)
-	client := &http.Client{Timeout: time.Duration(timeoutMs) * time.Millisecond}
+	client := &http.Client{}
 	resp, err := client.Do(req)
+	if err == nil && resp != nil {
+		g.ObserveUpstreamRateLimitHeaders(cand.Key.ID, resp.Header)
+	}
 	if err != nil {
+		// Distinguish deliberate parent-context cancellation (race winner /
+		// grace-window stop / client disconnect) from an actual upstream timeout.
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return 0, nil, 0, nil
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
+			return 0, nil, 0, &upstream.Error{Category: upstream.CategoryTimeout, Message: err.Error()}
+		}
 		if ne, ok := err.(net.Error); ok && ne.Timeout() {
 			return 0, nil, 0, &upstream.Error{Category: upstream.CategoryTimeout, Message: err.Error()}
 		}
@@ -192,22 +280,135 @@ func (g *Gateway) swarmCallOne(cand scheduler.Candidate, reqBodyBytes []byte, ti
 		uerr := upstream.Normalize(resp.StatusCode, string(body), resp.Header, strings.ToLower(parsed.Error.Param), strings.ToLower(parsed.Error.Code))
 		return resp.StatusCode, nil, 0, uerr
 	}
-	billed := 0
-	var parsed struct {
-		Usage *struct {
-			TotalTokens int `json:"total_tokens"`
-		} `json:"usage"`
-	}
-	if json.Unmarshal(body, &parsed) == nil && parsed.Usage != nil {
-		billed = parsed.Usage.TotalTokens
-	}
+	_, _, billed := swarmUsageFromBody(body)
 	return resp.StatusCode, body, billed, nil
 }
 
+// swarmGroupCandidatesByModel groups healthy candidates by ModelID while
+// preserving their scored order within each model, so multi-route / multi-key
+// models can fail over across routes instead of overwriting each other.
+func swarmGroupCandidatesByModel(cands []scheduler.Candidate) map[string][]scheduler.Candidate {
+	out := map[string][]scheduler.Candidate{}
+	for _, c := range cands {
+		out[c.Route.ModelID] = append(out[c.Route.ModelID], c)
+	}
+	return out
+}
+
+// trySwarmAggregators attempts configured aggregators in config order (and
+// across all healthy routes for each modelID), respecting swarmTotalDeadline.
+// When proposals is non-empty, it validates against collapsed short answers.
+func (g *Gateway) trySwarmAggregators(
+	ctx context.Context,
+	alias store.Alias,
+	reqBody []byte,
+	proposals []string,
+	rolePrefix string,
+	rfType string,
+	cls scheduler.Classification,
+	enabledRoutes []scheduler.Route,
+	keys map[string]scheduler.ProviderKey,
+	cfg scheduler.SchedulerConfig,
+	start time.Time,
+) *swarmSubCall {
+	aggregatorCands, _ := g.selectCandidates(cls, "", alias.AggregatorModels, enabledRoutes, keys, cfg)
+	aggregatorByModel := swarmGroupCandidatesByModel(aggregatorCands)
+
+	for _, modelID := range alias.AggregatorModels {
+		cands := aggregatorByModel[modelID]
+		for _, ac := range cands {
+			rem := swarmTotalDeadline - time.Since(start)
+			if rem <= 0 {
+				return nil
+			}
+			if ctx.Err() != nil {
+				return nil
+			}
+			sc := g.tryOneAggregator(ctx, ac, reqBody, proposals, rolePrefix, rfType, cls, rem)
+			if sc != nil {
+				return sc
+			}
+		}
+	}
+	return nil
+}
+
+// tryOneAggregator executes a single aggregator candidate attempt, releasing
+// any half-open probe lock immediately when the attempt finishes (never
+// deferred to the outer loop).
+func (g *Gateway) tryOneAggregator(
+	ctx context.Context,
+	ac scheduler.Candidate,
+	reqBody []byte,
+	proposals []string,
+	rolePrefix string,
+	rfType string,
+	cls scheduler.Classification,
+	remaining time.Duration,
+) *swarmSubCall {
+	if ac.Route.CircuitState == "half_open" {
+		if !g.acquireHalfOpen(ac.Route.ID) {
+			return nil
+		}
+		defer g.releaseHalfOpen(ac.Route.ID)
+	}
+	tier := upstream.TimeoutTierFor(ac.Route.ID, ac.Route.Name, ac.Route.ModelID, ac.Route.UpstreamModel, ac.Route.BaseURL, ac.Route.TaskRole, false)
+	timeoutMs := tier.TimeoutMs
+	if remMs := int(remaining.Milliseconds()); remMs < timeoutMs {
+		timeoutMs = remMs
+	}
+	if timeoutMs <= 0 {
+		return nil
+	}
+	callStart := time.Now()
+	status, respBody, usage, upstreamErr := g.swarmCallOne(ctx, ac, reqBody, timeoutMs)
+	latencyMs := int(time.Since(callStart).Milliseconds())
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return nil
+	}
+	if upstreamErr != nil {
+		g.applyFailure(ac, upstreamErr, status, latencyMs)
+		g.observe(ac, scheduler.SizeClassOf(cls.EstimatedTokens), string(upstreamErr.Category), time.Since(callStart), false)
+		return nil
+	}
+	vr := validator.Validate(respBody, nil, rfType)
+	if !vr.Valid {
+		_ = g.Store.RecordFailure(ac.Route.ID, ac.Key.ID, vr.Code, vr.Reason, latencyMs, false)
+		g.observe(ac, scheduler.SizeClassOf(cls.EstimatedTokens), "validator_fail", time.Since(callStart), false)
+		return nil
+	}
+	// Guard against degenerate collapsed aggregations (e.g. single-word "Sun"
+	// when proposals were full explanations).
+	if len(proposals) > 0 {
+		if content, ok := swarmProposalContent(respBody); !ok || swarmAggregatorCollapsed(content, proposals) {
+			_ = g.Store.RecordFailure(ac.Route.ID, ac.Key.ID, "fail_collapsed_aggregation", "aggregator output collapsed relative to proposals", latencyMs, false)
+			g.observe(ac, scheduler.SizeClassOf(cls.EstimatedTokens), "validator_fail", time.Since(callStart), false)
+			return nil
+		}
+	}
+	pT, cT, tot := swarmUsageFromBody(respBody)
+	if usage <= 0 {
+		usage = tot
+	}
+	return &swarmSubCall{
+		cand:          ac,
+		status:        status,
+		body:          respBody,
+		usage:         usage,
+		promptTok:     pT,
+		completionTok: cT,
+		latencyMs:     latencyMs,
+		role:          fmt.Sprintf("%s:%s (200)", rolePrefix, ac.Route.ModelID),
+		valid:         true,
+	}
+}
+
 // serveSwarm handles a request that resolved to a swarm-mode alias. It
-// fans out to healthy proposers in parallel, then asks an aggregator to
-// synthesise the final answer. Returns the final response body and the
-// list of successful sub-calls for audit/usage accounting.
+// fans out to healthy proposers in parallel (with a short grace window after
+// the first valid proposal to prevent tail-latency stalls), then asks an
+// aggregator to synthesise the final answer. If 0 proposals succeed, it
+// degrades to calling the aggregator directly with the original prompt
+// before returning 503.
 func (g *Gateway) serveSwarm(w http.ResponseWriter, r *http.Request, raw map[string]interface{}, bodyBytes []byte, token *store.ClientToken, displayModel string, cls scheduler.Classification, alias store.Alias, routes []scheduler.Route, keys map[string]scheduler.ProviderKey, cfg scheduler.SchedulerConfig) {
 	start := time.Now()
 	groupID := newSwarmGroupID()
@@ -220,6 +421,13 @@ func (g *Gateway) serveSwarm(w http.ResponseWriter, r *http.Request, raw map[str
 		}
 	}
 
+	rfType := ""
+	if rf, ok := raw["response_format"].(map[string]interface{}); ok {
+		if t, ok := rf["type"].(string); ok {
+			rfType = t
+		}
+	}
+
 	// ---- Proposer selection ----
 	maxProposers := alias.SwarmMaxProposers
 	if maxProposers <= 0 {
@@ -229,105 +437,123 @@ func (g *Gateway) serveSwarm(w http.ResponseWriter, r *http.Request, raw map[str
 	if len(proposerCands) > maxProposers {
 		proposerCands = proposerCands[:maxProposers]
 	}
-	if len(proposerCands) == 0 {
-		g.chatError(w, "openai", 503, fmt.Sprintf("没有可用或健康的候选模型。当前任务需求: [%s], 私密需求: [%v], 需要图片支持: [%s]。请在控制台添加对应可用模型或检查 API Key 状态。", cls.TaskType, cls.IsPrivate, swarmImgLabel(cls)), "no_healthy_route", "no_route_available")
-		return
-	}
-
-	// Build the proposer request body once (all proposers share the same body).
-	proposalBody, err := swarmProposalBody(bodyBytes, raw)
-	if err != nil {
-		g.chatError(w, "openai", 400, "failed to build proposal body: "+err.Error(), "invalid_request_error", "bad_request")
-		return
-	}
-
-	// ---- Parallel proposal fan-out ----
-	type proposalResult struct {
-		idx     int
-		subCall swarmSubCall
-	}
-	resultCh := make(chan proposalResult, len(proposerCands))
-	var wg sync.WaitGroup
-	proposalCtx := time.After(swarmProposalDeadline)
-
-	for i, cand := range proposerCands {
-		wg.Add(1)
-		go func(idx int, c scheduler.Candidate) {
-			defer wg.Done()
-			// Half-open probe lock: skip if can't acquire.
-			if c.Route.CircuitState == "half_open" {
-				if !g.acquireHalfOpen(c.Route.ID) {
-					return
-				}
-				defer g.releaseHalfOpen(c.Route.ID)
-			}
-			timeoutMs := swarmProposalTimeout(c)
-			callStart := time.Now()
-			status, respBody, usage, upstreamErr := g.swarmCallOne(c, proposalBody, timeoutMs)
-			latencyMs := int(time.Since(callStart).Milliseconds())
-			sc := swarmSubCall{
-				cand:      c,
-				status:    status,
-				body:      respBody,
-				usage:     usage,
-				latencyMs: latencyMs,
-				role:      fmt.Sprintf("swarm:proposer:%s (200)", c.Route.ModelID),
-			}
-			if upstreamErr != nil {
-				// Record failure metric, do not audit.
-				g.applyFailure(c, upstreamErr, status, latencyMs)
-				g.observe(c, scheduler.SizeClassOf(cls.EstimatedTokens), string(upstreamErr.Category), time.Since(callStart), false)
-				sc.role = fmt.Sprintf("swarm:proposer:%s (%d %s)", c.Route.ModelID, status, upstreamErr.Category)
-				resultCh <- proposalResult{idx: idx, subCall: sc}
-				return
-			}
-			// Check validity: HTTP 200 and choices[0].message.content non-empty.
-			content, ok := swarmProposalContent(respBody)
-			if !ok {
-				// Invalid proposal: record failure, don't audit.
-				_ = g.Store.RecordFailure(c.Route.ID, c.Key.ID, "fail_empty_content", "swarm proposal had no content", latencyMs, false)
-				g.observe(c, scheduler.SizeClassOf(cls.EstimatedTokens), "fail_empty_content", time.Since(callStart), false)
-				sc.role = fmt.Sprintf("swarm:proposer:%s (fail_empty_content)", c.Route.ModelID)
-				sc.status = 502
-				resultCh <- proposalResult{idx: idx, subCall: sc}
-				return
-			}
-			// Valid proposal.
-			sc.valid = true
-			sc.promptTok, sc.completionTok, sc.usage = swarmUsageFromBody(respBody)
-			sc.role = fmt.Sprintf("swarm:proposer:%s (200)", c.Route.ModelID)
-			_ = content // content is used later in aggregation
-			resultCh <- proposalResult{idx: idx, subCall: sc}
-		}(i, cand)
-	}
-
-	// Wait for all proposals or deadline.
-	go func() {
-		wg.Wait()
-		close(resultCh)
-	}()
 
 	var validProposals []swarmSubCall
-	var allProposalResults []swarmSubCall
-collectProposals:
-	for {
-		select {
-		case pr, ok := <-resultCh:
-			if !ok {
+	if len(proposerCands) > 0 {
+		// Build the proposer request body once (all proposers share the same body).
+		proposalBody, err := swarmProposalBody(bodyBytes, raw)
+		if err != nil {
+			g.chatError(w, "openai", 400, "failed to build proposal body: "+err.Error(), "invalid_request_error", "bad_request")
+			return
+		}
+
+		// ---- Parallel proposal fan-out with grace-window early stop ----
+		type proposalResult struct {
+			idx     int
+			subCall swarmSubCall
+		}
+		resultCh := make(chan proposalResult, len(proposerCands))
+		var wg sync.WaitGroup
+		propCtx, propCancel := context.WithTimeout(r.Context(), swarmProposalDeadline)
+
+		for i, cand := range proposerCands {
+			wg.Add(1)
+			go func(idx int, c scheduler.Candidate) {
+				defer wg.Done()
+				// Half-open probe lock: skip if can't acquire.
+				if c.Route.CircuitState == "half_open" {
+					if !g.acquireHalfOpen(c.Route.ID) {
+						return
+					}
+					defer g.releaseHalfOpen(c.Route.ID)
+				}
+				timeoutMs := swarmProposalTimeout(c)
+				callStart := time.Now()
+				status, respBody, usage, upstreamErr := g.swarmCallOne(propCtx, c, proposalBody, timeoutMs)
+				latencyMs := int(time.Since(callStart).Milliseconds())
+				// Cancelled because grace window elapsed or client disconnected:
+				// do not record a failure against a healthy route.
+				if errors.Is(propCtx.Err(), context.Canceled) {
+					return
+				}
+				sc := swarmSubCall{
+					cand:      c,
+					status:    status,
+					body:      respBody,
+					usage:     usage,
+					latencyMs: latencyMs,
+					role:      fmt.Sprintf("swarm:proposer:%s (200)", c.Route.ModelID),
+				}
+				if upstreamErr != nil {
+					g.applyFailure(c, upstreamErr, status, latencyMs)
+					g.observe(c, scheduler.SizeClassOf(cls.EstimatedTokens), string(upstreamErr.Category), time.Since(callStart), false)
+					sc.role = fmt.Sprintf("swarm:proposer:%s (%d %s)", c.Route.ModelID, status, upstreamErr.Category)
+					resultCh <- proposalResult{idx: idx, subCall: sc}
+					return
+				}
+				// Check validity: HTTP 200 and choices[0].message.content non-empty.
+				if _, ok := swarmProposalContent(respBody); !ok {
+					_ = g.Store.RecordFailure(c.Route.ID, c.Key.ID, "fail_empty_content", "swarm proposal had no content", latencyMs, false)
+					g.observe(c, scheduler.SizeClassOf(cls.EstimatedTokens), "fail_empty_content", time.Since(callStart), false)
+					sc.role = fmt.Sprintf("swarm:proposer:%s (fail_empty_content)", c.Route.ModelID)
+					sc.status = 502
+					resultCh <- proposalResult{idx: idx, subCall: sc}
+					return
+				}
+				sc.valid = true
+				sc.promptTok, sc.completionTok, sc.usage = swarmUsageFromBody(respBody)
+				sc.role = fmt.Sprintf("swarm:proposer:%s (200)", c.Route.ModelID)
+				resultCh <- proposalResult{idx: idx, subCall: sc}
+			}(i, cand)
+		}
+
+		go func() {
+			wg.Wait()
+			close(resultCh)
+		}()
+
+		var graceTimer *time.Timer
+		var graceCh <-chan time.Time
+	collectProposals:
+		for {
+			select {
+			case pr, ok := <-resultCh:
+				if !ok {
+					break collectProposals
+				}
+				if pr.subCall.valid {
+					validProposals = append(validProposals, pr.subCall)
+					// Start the short grace window once the first valid proposal
+					// arrives so a slow straggler cannot stall the whole request.
+					if len(validProposals) == 1 && len(proposerCands) > 1 && swarmGraceWindow > 0 {
+						graceTimer = time.NewTimer(swarmGraceWindow)
+						graceCh = graceTimer.C
+					}
+				}
+			case <-graceCh:
+				break collectProposals
+			case <-propCtx.Done():
 				break collectProposals
 			}
-			allProposalResults = append(allProposalResults, pr.subCall)
-			if pr.subCall.valid {
-				validProposals = append(validProposals, pr.subCall)
-			}
-		case <-proposalCtx:
-			break collectProposals
 		}
+		if graceTimer != nil {
+			graceTimer.Stop()
+		}
+		// Cancel any remaining slow proposers immediately.
+		propCancel()
 	}
 
 	// ---- Degradation ladder ----
 	if len(validProposals) == 0 {
-		// c. No valid proposals -> 503.
+		// c. No valid proposals -> degrade to calling an aggregator directly
+		// with the original prompt before giving up with 503.
+		if directBody, err := swarmDirectBody(bodyBytes); err == nil {
+			if aggRes := g.trySwarmAggregators(r.Context(), alias, directBody, nil, "swarm:fallback-aggregator", rfType, cls, enabledRoutes, keys, cfg, start); aggRes != nil {
+				w.Header().Set("x-gateway-swarm", "fallback-aggregator")
+				g.finalizeSwarm(w, r, raw, token, displayModel, cls, aggRes.body, nil, aggRes, groupID, start)
+				return
+			}
+		}
 		g.chatError(w, "openai", 503, fmt.Sprintf("没有可用或健康的候选模型。当前任务需求: [%s], 私密需求: [%v], 需要图片支持: [%s]。请在控制台添加对应可用模型或检查 API Key 状态。", cls.TaskType, cls.IsPrivate, swarmImgLabel(cls)), "no_healthy_route", "no_route_available")
 		return
 	}
@@ -339,91 +565,21 @@ collectProposals:
 	}
 
 	// a. Two or more valid proposals -> aggregate.
-	// Extract proposal contents for the aggregator prompt.
 	var proposalContents []string
 	for _, vp := range validProposals {
 		content, _ := swarmProposalContent(vp.body)
 		proposalContents = append(proposalContents, content)
 	}
 
-	// ---- Aggregator selection ----
-	aggregatorCands, _ := g.selectCandidates(cls, "", alias.AggregatorModels, enabledRoutes, keys, cfg)
-	// Build a map for quick lookup by model ID, preserving config order.
-	aggregatorByModel := map[string]scheduler.Candidate{}
-	for _, ac := range aggregatorCands {
-		aggregatorByModel[ac.Route.ModelID] = ac
-	}
-
-	// Try aggregators in the configured order (not re-sorted by score).
-	rfType := ""
-	if rf, ok := raw["response_format"].(map[string]interface{}); ok {
-		if t, ok := rf["type"].(string); ok {
-			rfType = t
+	aggBody, err := swarmAggregatorBody(bodyBytes, raw, proposalContents)
+	if err == nil {
+		if aggregatorResult := g.trySwarmAggregators(r.Context(), alias, aggBody, proposalContents, "swarm:aggregator", rfType, cls, enabledRoutes, keys, cfg, start); aggregatorResult != nil {
+			g.finalizeSwarm(w, r, raw, token, displayModel, cls, aggregatorResult.body, validProposals, aggregatorResult, groupID, start)
+			return
 		}
 	}
 
-	var aggregatorResult *swarmSubCall
-	for _, modelID := range alias.AggregatorModels {
-		// Enforce the total 120s deadline: once exceeded, stop trying
-		// further aggregators and degrade back to the proposals.
-		if time.Since(start) >= swarmTotalDeadline {
-			break
-		}
-		ac, ok := aggregatorByModel[modelID]
-		if !ok {
-			continue
-		}
-		// Half-open probe lock.
-		if ac.Route.CircuitState == "half_open" {
-			if !g.acquireHalfOpen(ac.Route.ID) {
-				continue
-			}
-			defer g.releaseHalfOpen(ac.Route.ID)
-		}
-		aggBody, err := swarmAggregatorBody(bodyBytes, raw, proposalContents)
-		if err != nil {
-			continue
-		}
-		tier := upstream.TimeoutTierFor(ac.Route.ID, ac.Route.Name, ac.Route.ModelID, ac.Route.UpstreamModel, ac.Route.BaseURL, ac.Route.TaskRole, false)
-		callStart := time.Now()
-		status, respBody, usage, upstreamErr := g.swarmCallOne(ac, aggBody, tier.TimeoutMs)
-		latencyMs := int(time.Since(callStart).Milliseconds())
-		if upstreamErr != nil {
-			g.applyFailure(ac, upstreamErr, status, latencyMs)
-			g.observe(ac, scheduler.SizeClassOf(cls.EstimatedTokens), string(upstreamErr.Category), time.Since(callStart), false)
-			continue
-		}
-		// Validate the aggregator response.
-		vr := validator.Validate(respBody, nil, rfType)
-		if !vr.Valid {
-			_ = g.Store.RecordFailure(ac.Route.ID, ac.Key.ID, vr.Code, vr.Reason, latencyMs, false)
-			g.observe(ac, scheduler.SizeClassOf(cls.EstimatedTokens), "validator_fail", time.Since(callStart), false)
-			continue
-		}
-		// Aggregator succeeded.
-		pT, cT, _ := swarmUsageFromBody(respBody)
-		sc := swarmSubCall{
-			cand:          ac,
-			status:        status,
-			body:          respBody,
-			usage:         usage,
-			promptTok:     pT,
-			completionTok: cT,
-			latencyMs:     latencyMs,
-			role:          fmt.Sprintf("swarm:aggregator:%s (200)", ac.Route.ModelID),
-			valid:         true,
-		}
-		aggregatorResult = &sc
-		break
-	}
-
-	if aggregatorResult != nil {
-		// Aggregation succeeded: return the aggregator's response.
-		g.finalizeSwarm(w, r, raw, token, displayModel, cls, aggregatorResult.body, validProposals, aggregatorResult, groupID, start)
-		return
-	}
-
-	// d. All aggregators failed -> return the first valid proposal, status 200.
+	// d. All aggregators failed or collapsed -> return the first valid proposal, status 200.
 	g.finalizeSwarm(w, r, raw, token, displayModel, cls, validProposals[0].body, validProposals, nil, groupID, start)
 }
 
@@ -438,67 +594,59 @@ func (g *Gateway) finalizeSwarm(w http.ResponseWriter, r *http.Request, raw map[
 			allSubCalls = append(allSubCalls, p)
 			totalPrompt += p.promptTok
 			totalCompletion += p.completionTok
-			if p.promptTok > 0 || p.completionTok > 0 {
-				totalBilled += p.usage
-			} else {
-				// No usage split: count total only.
-				totalBilled += p.usage
-			}
+			totalBilled += p.usage
 		}
 	}
 	if aggregator != nil {
 		allSubCalls = append(allSubCalls, *aggregator)
 		totalPrompt += aggregator.promptTok
 		totalCompletion += aggregator.completionTok
-		if aggregator.promptTok > 0 || aggregator.completionTok > 0 {
-			totalBilled += aggregator.usage
-		} else {
-			totalBilled += aggregator.usage
-		}
+		totalBilled += aggregator.usage
 	}
 
 	// Replace the response body's usage with the summed totals.
 	respBody = swarmReplaceUsage(respBody, totalPrompt, totalCompletion, totalBilled)
 
 	// Write audit rows: one per successful sub-call, all linked by the
-	// same swarm_group_id. Each row records its own route/key/model and
-	// its own billed tokens; the client's original model is preserved in
-	// RequestedModel so the swarm fan-out is visible in the audit trail.
+	// same swarm_group_id.
 	rawModel := strings.TrimSpace(stringVal(raw["model"]))
 	msgs := parseMessages(raw["messages"])
+	tokenIncrement := 0
 	for _, sc := range allSubCalls {
-		// Cost tracking (market reference, never actual spend): price this
-		// sub-call from its own usage split. Unknown price or missing
-		// usage split => costUSD stays nil (NULL in the audit row).
 		var costUSD *float64
 		if p, c, ok := parseUsageSplit(sc.body, false); ok {
 			if v, found := CostFor(sc.cand.Route.ModelID, int64(p), int64(c)); found {
 				costUSD = &v
 			}
 		}
+		billed := sc.usage
+		usageSource := "upstream"
+		if billed <= 0 {
+			billed = cls.EstimatedTokens
+			usageSource = "estimate"
+		}
+		tokenIncrement += billed
 		chainJSON, _ := json.Marshal([]string{sc.role})
 		_ = g.Store.AddAudit(store.AuditRow{
 			RequestID: newRequestID(), Timestamp: time.Now().UTC().Format("2006-01-02T15:04:05.000Z07:00"),
 			SessionKey: cls.SessionKey, ClientTokenID: token.ID, ClientTokenName: token.Name,
 			DetectedTaskType: cls.TaskType, IsPrivate: cls.IsPrivate,
 			SelectedProviderKeyID: sc.cand.Key.ID, SelectedRouteID: sc.cand.Route.ID, SelectedModelID: sc.cand.Route.ModelID,
-			FailoverChainJSON: string(chainJSON), EstimatedTokens: cls.EstimatedTokens, BilledTokens: sc.usage, CostUSD: costUSD,
-			UsageSource: "upstream", LatencyMs: sc.latencyMs, StatusCode: 200, ValidatorResult: "pass",
+			FailoverChainJSON: string(chainJSON), EstimatedTokens: cls.EstimatedTokens, BilledTokens: billed, CostUSD: costUSD,
+			UsageSource: usageSource, LatencyMs: sc.latencyMs, StatusCode: 200, ValidatorResult: "pass",
 			PreviewPrompt: previewPrompt(msgs), RequestedModel: rawModel, SwarmGroupID: groupID,
 		})
-		// Record success and reset any 429 cooldown for this sub-call.
-		_ = g.Store.RecordSuccess(sc.cand.Route.ID, sc.cand.Key.ID, sc.usage, 0, sc.latencyMs)
+		_ = g.Store.RecordSuccess(sc.cand.Route.ID, sc.cand.Key.ID, billed, 0, sc.latencyMs)
 		g.observe(sc.cand, scheduler.SizeClassOf(cls.EstimatedTokens), "ok", time.Duration(sc.latencyMs)*time.Millisecond, false)
 		_ = g.Store.ResetKey429(sc.cand.Key.ID)
 	}
 
 	// Increment the client token's usage once with the summed billed total.
-	_ = g.Store.IncrementTokenUsage(token.ID, totalBilled)
+	_ = g.Store.IncrementTokenUsage(token.ID, tokenIncrement)
 
 	// Write the final response. When the client requested streaming
 	// (raw["stream"] == true), synthesize an SSE replay from the final
-	// non-streaming body: one content chunk + one usage chunk + [DONE].
-	// Otherwise return the non-streaming JSON as before.
+	// non-streaming body.
 	stream := false
 	if s, ok := raw["stream"].(bool); ok {
 		stream = s
@@ -520,7 +668,7 @@ func swarmImgLabel(cls scheduler.Classification) string {
 
 // swarmReplaceUsage rewrites the usage block of a non-streaming upstream
 // response body with the summed prompt/completion/total token counts from
-// all swarm sub-calls. If the body has no usage block, it is left as-is.
+// all swarm sub-calls.
 func swarmReplaceUsage(body []byte, prompt, completion, total int) []byte {
 	var parsed map[string]interface{}
 	if err := json.Unmarshal(body, &parsed); err != nil {
@@ -539,13 +687,14 @@ func swarmReplaceUsage(body []byte, prompt, completion, total int) []byte {
 }
 
 // swarmSynthesizeSSE converts a non-streaming chat completion body into an
-// SSE stream replay: one content chunk (delta with the full answer,
-// finish_reason "stop"), one usage chunk, and a [DONE] sentinel. The
-// caller's displayModel is used as the response id prefix.
+// OpenAI-compatible SSE stream replay: one content chunk (with role, model,
+// created, and finish_reason "stop"), one usage chunk, and a properly
+// terminated [DONE] sentinel.
 func swarmSynthesizeSSE(body []byte, displayModel string, prompt, completion, total int) []byte {
-	// Extract the content and id from the non-streaming body.
 	var parsed struct {
 		ID      string `json:"id"`
+		Model   string `json:"model"`
+		Created int64  `json:"created"`
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
@@ -553,7 +702,6 @@ func swarmSynthesizeSSE(body []byte, displayModel string, prompt, completion, to
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		// If we can't parse, return the original body (non-streaming fallback).
 		return body
 	}
 	content := ""
@@ -564,17 +712,35 @@ func swarmSynthesizeSSE(body []byte, displayModel string, prompt, completion, to
 	if id == "" {
 		id = "chatcmpl-swarm"
 	}
-	// Chunk 1: content delta with finish_reason "stop".
+	model := displayModel
+	if model == "" {
+		model = parsed.Model
+	}
+	created := parsed.Created
+	if created == 0 {
+		created = time.Now().Unix()
+	}
+	// Chunk 1: content delta with role and finish_reason "stop".
 	chunk1 := map[string]interface{}{
-		"id": id, "object": "chat.completion.chunk",
+		"id":      id,
+		"object":  "chat.completion.chunk",
+		"created": created,
+		"model":   model,
 		"choices": []map[string]interface{}{
-			{"index": 0, "delta": map[string]interface{}{"content": content}, "finish_reason": "stop"},
+			{
+				"index":         0,
+				"delta":         map[string]interface{}{"role": "assistant", "content": content},
+				"finish_reason": "stop",
+			},
 		},
 	}
 	chunk1Bytes, _ := json.Marshal(chunk1)
-	// Chunk 2: usage chunk (no choices content, just usage).
+	// Chunk 2: usage chunk.
 	chunk2 := map[string]interface{}{
-		"id": id, "object": "chat.completion.chunk",
+		"id":      id,
+		"object":  "chat.completion.chunk",
+		"created": created,
+		"model":   model,
 		"choices": []map[string]interface{}{},
 		"usage": map[string]interface{}{
 			"prompt_tokens":     prompt,
@@ -588,6 +754,6 @@ func swarmSynthesizeSSE(body []byte, displayModel string, prompt, completion, to
 	sb.Write(chunk1Bytes)
 	sb.WriteString("\n\ndata: ")
 	sb.Write(chunk2Bytes)
-	sb.WriteString("\n\ndata: [DONE]\n")
+	sb.WriteString("\n\ndata: [DONE]\n\n")
 	return []byte(sb.String())
 }
