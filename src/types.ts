@@ -5,6 +5,7 @@ export type ViewId =
   | 'routing'
   | 'gateway'
   | 'usage'
+  | 'mcp'
   | 'library'
   | 'settings';
 
@@ -311,9 +312,31 @@ export interface GatewayDiagnosticsState {
   cleanupChecklist: Array<{ kind: string; targetId: string; label: string }>;
 }
 
+export interface MCPToolSummary {
+  name: string;
+  description?: string;
+}
+
+export interface MCPServerItem {
+  id: string;
+  name: string;
+  url: string;
+  toolPrefix: string;
+  effectivePrefix: string;
+  enabled: boolean;
+  timeoutMs: number;
+  hasHeaders: boolean;
+  cachedToolCount: number;
+  lastSyncedAt: string | null;
+  lastError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface SwitchyardState {
   version: string;
   gatewayUrl: string;
+  mcpServers?: MCPServerItem[];
   adaptive?: AdaptiveOverviewState;
   catalogWatch?: CatalogWatchState;
   quotaForecasts?: QuotaForecastEntry[];

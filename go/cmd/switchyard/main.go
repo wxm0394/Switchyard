@@ -146,6 +146,8 @@ func main() {
 	mux.HandleFunc("/api/v1/messages", gw.HandleAnthropicMessages)
 	mux.HandleFunc("/v1/messages/count_tokens", gw.HandleAnthropicCountTokens)
 	mux.HandleFunc("/api/v1/messages/count_tokens", gw.HandleAnthropicCountTokens)
+	mux.HandleFunc("/mcp", gw.HandleMCP)
+	mux.HandleFunc("/api/mcp", gw.HandleMCP)
 	guard := gateway.AdminGuardConfig{
 		Password:       strings.TrimSpace(os.Getenv("GATEWAY_ADMIN_PASSWORD")),
 		Production:     os.Getenv("NODE_ENV") == "production",

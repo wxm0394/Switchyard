@@ -83,6 +83,11 @@ CREATE TABLE IF NOT EXISTS model_aliases (
   mode TEXT NOT NULL DEFAULT 'single', aggregator_models_json TEXT,
   swarm_max_proposers INTEGER NOT NULL DEFAULT 5,
   race_hedge_delay_ms INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS mcp_servers (
+  id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL,
+  headers_encrypted TEXT NOT NULL DEFAULT '', tool_prefix TEXT NOT NULL DEFAULT '',
+  enabled INTEGER NOT NULL DEFAULT 1, timeout_ms INTEGER NOT NULL DEFAULT 15000,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 `
 
 const migrations = `
@@ -135,6 +140,20 @@ type ClientToken struct {
 	UsedTokens   int
 	RequestCount int
 	Note         string
+}
+
+// MCPServer represents a registered upstream Streamable HTTP MCP server
+// aggregated by Switchyard's /mcp gateway.
+type MCPServer struct {
+	ID               string
+	Name             string
+	URL              string
+	HeadersEncrypted string
+	ToolPrefix       string
+	Enabled          bool
+	TimeoutMs        int
+	CreatedAt        string
+	UpdatedAt        string
 }
 
 type AuditRow struct {
@@ -206,6 +225,10 @@ type Store interface {
 	GetKaggleState(providerKeyID string) (KaggleState, bool, error)
 	UpsertKaggleState(state KaggleState) error
 	UpdateKaggleKey(providerKeyID, encryptedKey, keyMask, expiresAt, lastRefreshAt string) error
+	ListMCPServers() ([]MCPServer, error)
+	GetMCPServer(id string) (*MCPServer, error)
+	UpsertMCPServer(srv MCPServer) error
+	DeleteMCPServer(id string) error
 }
 
 // ---- MemStore ----
@@ -220,6 +243,7 @@ type MemStore struct {
 	metrics map[string]scheduler.Metrics
 	quotas  map[string]scheduler.Quota
 	kaggle  map[string]KaggleState
+	mcp     map[string]MCPServer
 	aff     map[string]struct {
 		route, key string
 		exp        time.Time
@@ -234,6 +258,7 @@ func NewMemStore() *MemStore {
 		config: scheduler.SchedulerConfig{DispatchMode: "auto", WeightsJSON: `{"wSticky":0.35,"wRole":0.30,"wRel":0.20,"wCost":0.10,"wLat":0.05}`, RateLimitRPM: 120, PrivacyMode: "off"},
 		metrics: map[string]scheduler.Metrics{}, quotas: map[string]scheduler.Quota{},
 		kaggle: map[string]KaggleState{},
+		mcp: map[string]MCPServer{},
 		aff: map[string]struct {
 			route, key string
 			exp        time.Time
@@ -650,5 +675,54 @@ func (m *MemStore) ClearAudit() error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.audit = nil
+	return nil
+}
+
+func (m *MemStore) ListMCPServers() ([]MCPServer, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]MCPServer, 0, len(m.mcp))
+	for _, srv := range m.mcp {
+		out = append(out, srv)
+	}
+	return out, nil
+}
+func (m *MemStore) GetMCPServer(id string) (*MCPServer, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	srv, ok := m.mcp[id]
+	if !ok {
+		return nil, nil
+	}
+	c := srv
+	return &c, nil
+}
+func (m *MemStore) UpsertMCPServer(srv MCPServer) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.mcp == nil {
+		m.mcp = map[string]MCPServer{}
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if srv.CreatedAt == "" {
+		if prev, ok := m.mcp[srv.ID]; ok && prev.CreatedAt != "" {
+			srv.CreatedAt = prev.CreatedAt
+		} else {
+			srv.CreatedAt = now
+		}
+	}
+	if srv.UpdatedAt == "" {
+		srv.UpdatedAt = now
+	}
+	if srv.TimeoutMs <= 0 {
+		srv.TimeoutMs = 15000
+	}
+	m.mcp[srv.ID] = srv
+	return nil
+}
+func (m *MemStore) DeleteMCPServer(id string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.mcp, id)
 	return nil
 }

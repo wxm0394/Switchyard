@@ -231,15 +231,27 @@ func (g *Gateway) swarmCallOne(ctx context.Context, cand scheduler.Candidate, re
 	if err != nil {
 		return 0, nil, 0, &upstream.Error{Category: upstream.CategoryAuthInvalid, Message: "stored key could not be decrypted"}
 	}
-	reqBody := map[string]interface{}{}
-	_ = json.Unmarshal(reqBodyBytes, &reqBody)
-	reqBody["model"] = cand.Route.UpstreamModel
-	delete(reqBody, "metadata")
-	fwd, _ := json.Marshal(reqBody)
-	base := strings.TrimRight(cand.Route.BaseURL, "/")
-	url := base + "/chat/completions"
-	if strings.HasSuffix(base, "/chat/completions") {
-		url = base
+	nativeGemini := isNativeGeminiProvider(cand.Route.ProviderType) || isNativeGeminiProvider(cand.Key.ProviderType)
+	var fwd []byte
+	var url string
+	if nativeGemini {
+		var convErr error
+		fwd, convErr = openAIToGeminiRequest(reqBodyBytes)
+		if convErr != nil {
+			return 400, nil, 0, &upstream.Error{Category: upstream.CategoryBadRequest, Message: convErr.Error()}
+		}
+		url = geminiEndpointURL(cand.Route.BaseURL, cand.Route.UpstreamModel, false)
+	} else {
+		reqBody := map[string]interface{}{}
+		_ = json.Unmarshal(reqBodyBytes, &reqBody)
+		reqBody["model"] = cand.Route.UpstreamModel
+		delete(reqBody, "metadata")
+		fwd, _ = json.Marshal(reqBody)
+		base := strings.TrimRight(cand.Route.BaseURL, "/")
+		url = base + "/chat/completions"
+		if strings.HasSuffix(base, "/chat/completions") {
+			url = base
+		}
 	}
 	if timeoutMs <= 0 {
 		timeoutMs = 1000
@@ -252,7 +264,11 @@ func (g *Gateway) swarmCallOne(ctx context.Context, cand scheduler.Candidate, re
 		return 0, nil, 0, &upstream.Error{Category: upstream.CategoryServerError, Message: err.Error()}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
+	if nativeGemini {
+		req.Header.Set("x-goog-api-key", key)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 	g.keyPacer().RecordDispatch(cand.Key.ID, cand.Key.RPMLimit, time.Now())
 	client := &http.Client{Transport: sharedUpstreamTransport}
 	resp, err := client.Do(req)
@@ -285,6 +301,13 @@ func (g *Gateway) swarmCallOne(ctx context.Context, cand scheduler.Candidate, re
 		_ = json.Unmarshal(body, &parsed)
 		uerr := upstream.Normalize(resp.StatusCode, string(body), resp.Header, strings.ToLower(parsed.Error.Param), strings.ToLower(parsed.Error.Code))
 		return resp.StatusCode, nil, 0, uerr
+	}
+	if nativeGemini {
+		oaiBody, tot, convErr := geminiToOpenAIResponse(body, cand.Route.UpstreamModel)
+		if convErr != nil {
+			return resp.StatusCode, nil, 0, &upstream.Error{Category: upstream.CategoryServerError, Message: convErr.Error()}
+		}
+		return resp.StatusCode, oaiBody, tot, nil
 	}
 	_, _, billed := swarmUsageFromBody(body)
 	return resp.StatusCode, body, billed, nil

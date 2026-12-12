@@ -155,17 +155,32 @@ func (g *Gateway) callUpstreamStream(
 			upstreamErr: &upstream.Error{Category: upstream.CategoryAuthInvalid, Message: "stored key could not be decrypted"},
 		}
 	}
-	reqBody := map[string]interface{}{}
-	_ = json.Unmarshal(origBody, &reqBody)
-	reqBody["model"] = cand.Route.UpstreamModel
-	delete(reqBody, "metadata")
-	ensureStreamUsage(reqBody)
-	fwd, _ := json.Marshal(reqBody)
+	nativeGemini := isNativeGeminiProvider(cand.Route.ProviderType) || isNativeGeminiProvider(cand.Key.ProviderType)
+	var fwd []byte
+	var url string
+	if nativeGemini {
+		var convErr error
+		fwd, convErr = openAIToGeminiRequest(origBody)
+		if convErr != nil {
+			return streamResult{
+				statusCode:  400,
+				upstreamErr: &upstream.Error{Category: upstream.CategoryBadRequest, Message: convErr.Error()},
+			}
+		}
+		url = geminiEndpointURL(cand.Route.BaseURL, cand.Route.UpstreamModel, true)
+	} else {
+		reqBody := map[string]interface{}{}
+		_ = json.Unmarshal(origBody, &reqBody)
+		reqBody["model"] = cand.Route.UpstreamModel
+		delete(reqBody, "metadata")
+		ensureStreamUsage(reqBody)
+		fwd, _ = json.Marshal(reqBody)
 
-	base := strings.TrimRight(cand.Route.BaseURL, "/")
-	url := base + "/chat/completions"
-	if strings.HasSuffix(base, "/chat/completions") {
-		url = base
+		base := strings.TrimRight(cand.Route.BaseURL, "/")
+		url = base + "/chat/completions"
+		if strings.HasSuffix(base, "/chat/completions") {
+			url = base
+		}
 	}
 
 	reqCtx, cancelReq := context.WithCancel(ctx)
@@ -197,7 +212,11 @@ func (g *Gateway) callUpstreamStream(
 		}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
+	if nativeGemini {
+		req.Header.Set("x-goog-api-key", key)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 
 	resp, err := sharedStreamHTTPClient.Do(req)
 	if err == nil && resp != nil {
@@ -255,6 +274,11 @@ func (g *Gateway) callUpstreamStream(
 	var pendingLines []string
 	var tr *anthropicStreamTranslator
 	res := streamResult{statusCode: resp.StatusCode}
+	gemStreamID := ""
+	gemToolSeq := 0
+	if nativeGemini {
+		gemStreamID = newGeminiChatID()
+	}
 
 	commit := func() {
 		res.committed = true
@@ -288,6 +312,13 @@ func (g *Gateway) callUpstreamStream(
 	for {
 		line, readErr := reader.ReadString('\n')
 		if len(line) > 0 {
+			if nativeGemini {
+				translated, ok := geminiSSELineToOpenAI(line, cand.Route.UpstreamModel, gemStreamID, &gemToolSeq)
+				if !ok {
+					goto checkReadErr
+				}
+				line = translated
+			}
 			hasContent, hasReasoning, pTok, cTok, totTok, hasUsage := inspectSSELine(line)
 			if hasUsage {
 				if totTok > 0 {
@@ -328,6 +359,7 @@ func (g *Gateway) callUpstreamStream(
 			}
 		}
 
+	checkReadErr:
 		if readErr != nil {
 			if errors.Is(readErr, io.EOF) {
 				if !res.committed {
@@ -336,6 +368,9 @@ func (g *Gateway) callUpstreamStream(
 				}
 				if format == "anthropic" && tr != nil {
 					_, _ = w.Write(tr.Finish())
+					flush()
+				} else if nativeGemini {
+					_, _ = w.Write([]byte("data: [DONE]\n\n"))
 					flush()
 				}
 				return res

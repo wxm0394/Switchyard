@@ -56,6 +56,8 @@ type Gateway struct {
 	headerQuotas       map[string]HeaderRateLimitObservation
 	probeBackoffs      map[string]cooldownProbeBackoff
 	lastCooldownProbes []CooldownProbeResult
+	mcpMu              sync.Mutex
+	mcpState           *mcpRuntime
 }
 
 type rateWindow struct {
@@ -1430,34 +1432,50 @@ func (g *Gateway) callUpstream(cand scheduler.Candidate, origBody []byte, raw ma
 	if err != nil {
 		return 0, nil, 0, &upstream.Error{Category: upstream.CategoryAuthInvalid, Message: "stored key could not be decrypted"}
 	}
-	reqBody := map[string]interface{}{}
-	_ = json.Unmarshal(origBody, &reqBody)
-	reqBody["model"] = cand.Route.UpstreamModel
-	// Remove gateway-only fields if present.
-	delete(reqBody, "metadata")
-	// Streaming: ask the upstream for a usage chunk, so cost tracking
-	// (and the billed-token count) use the real split instead of the
-	// prompt estimate. The Anthropic path already does this in
-	// translateAnthropicRequest; the OpenAI path did not, which is why
-	// Roo's streaming coder requests were never priced.
-	if stream {
-		ensureStreamUsage(reqBody)
-	}
-	fwd, _ := json.Marshal(reqBody)
-	base := strings.TrimRight(cand.Route.BaseURL, "/")
-	url := base + "/chat/completions"
-	// Base URLs in Node already point at /v1; a base ending in /v1
-	// yields /v1/chat/completions, which is correct. A base that
-	// already ends in /chat/completions is left alone.
-	if strings.HasSuffix(base, "/chat/completions") {
-		url = base
+	nativeGemini := isNativeGeminiProvider(cand.Route.ProviderType) || isNativeGeminiProvider(cand.Key.ProviderType)
+	var fwd []byte
+	var url string
+	if nativeGemini {
+		var convErr error
+		fwd, convErr = openAIToGeminiRequest(origBody)
+		if convErr != nil {
+			return 400, nil, 0, &upstream.Error{Category: upstream.CategoryBadRequest, Message: convErr.Error()}
+		}
+		url = geminiEndpointURL(cand.Route.BaseURL, cand.Route.UpstreamModel, false)
+	} else {
+		reqBody := map[string]interface{}{}
+		_ = json.Unmarshal(origBody, &reqBody)
+		reqBody["model"] = cand.Route.UpstreamModel
+		// Remove gateway-only fields if present.
+		delete(reqBody, "metadata")
+		// Streaming: ask the upstream for a usage chunk, so cost tracking
+		// (and the billed-token count) use the real split instead of the
+		// prompt estimate. The Anthropic path already does this in
+		// translateAnthropicRequest; the OpenAI path did not, which is why
+		// Roo's streaming coder requests were never priced.
+		if stream {
+			ensureStreamUsage(reqBody)
+		}
+		fwd, _ = json.Marshal(reqBody)
+		base := strings.TrimRight(cand.Route.BaseURL, "/")
+		url = base + "/chat/completions"
+		// Base URLs in Node already point at /v1; a base ending in /v1
+		// yields /v1/chat/completions, which is correct. A base that
+		// already ends in /chat/completions is left alone.
+		if strings.HasSuffix(base, "/chat/completions") {
+			url = base
+		}
 	}
 	req, err := http.NewRequest("POST", url, bytes.NewReader(fwd))
 	if err != nil {
 		return 0, nil, 0, &upstream.Error{Category: upstream.CategoryServerError, Message: err.Error()}
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+key)
+	if nativeGemini {
+		req.Header.Set("x-goog-api-key", key)
+	} else {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
 	client := pooledHTTPClient(timeoutMs)
 	resp, err := client.Do(req)
 	if err == nil && resp != nil {
@@ -1483,6 +1501,13 @@ func (g *Gateway) callUpstream(cand scheduler.Candidate, origBody []byte, raw ma
 		_ = json.Unmarshal(body, &parsed)
 		uerr := upstream.Normalize(resp.StatusCode, string(body), resp.Header, strings.ToLower(parsed.Error.Param), strings.ToLower(parsed.Error.Code))
 		return resp.StatusCode, nil, 0, uerr
+	}
+	if nativeGemini {
+		oaiBody, tot, convErr := geminiToOpenAIResponse(body, cand.Route.UpstreamModel)
+		if convErr != nil {
+			return resp.StatusCode, nil, 0, &upstream.Error{Category: upstream.CategoryServerError, Message: convErr.Error()}
+		}
+		return resp.StatusCode, oaiBody, tot, nil
 	}
 	billed := 0
 	if !stream {

@@ -15,6 +15,7 @@ import {
   Lock,
   PanelTop,
   Play,
+  Plug,
   Plus,
   RefreshCw,
   Search,
@@ -23,14 +24,19 @@ import {
   ShieldCheck,
   Sparkles,
   Terminal,
+  Trash2,
   Zap,
 } from 'lucide-react';
-import type { AliasMode, RoutingGroup, SwitchyardState, ViewId } from './types';
+import type { AliasMode, MCPServerItem, MCPToolSummary, RoutingGroup, SwitchyardState, ViewId } from './types';
 import {
   AdminAuthError,
   cleanupOrphanedResources,
   clearAuditLogs,
+  createMCPServer,
+  deleteMCPServer,
   onboardBatchModels,
+  patchMCPServer,
+  refreshMCPServer,
   runCooldownProbeNow,
   createGatewayAlias,
   createGatewayRoute,
@@ -75,6 +81,7 @@ const NAV_SECTIONS: { group: string; items: { id: ViewId; label: string; icon: R
   {
     group: 'Extend',
     items: [
+      { id: 'mcp', label: 'MCP Gateway', icon: Plug },
       { id: 'library', label: 'Presets', icon: BookOpen },
     ],
   },
@@ -94,9 +101,27 @@ export default function App() {
   const [showAddProvider, setShowAddProvider] = useState(false);
   const [newProvPreset, setNewProvPreset] = useState('openrouter');
   const [newProvName, setNewProvName] = useState('OpenRouter');
+  const [newProvType, setNewProvType] = useState<'openai-compatible' | 'gemini'>('openai-compatible');
   const [newProvUrl, setNewProvUrl] = useState('https://openrouter.ai/api/v1');
   const [newProvKey, setNewProvKey] = useState('');
   const [newProvModels, setNewProvModels] = useState('google/gemini-3-flash-preview, qwen3.6-27b');
+
+  // MCP Gateway panel state
+  const [showAddMCP, setShowAddMCP] = useState(false);
+  const [newMcpName, setNewMcpName] = useState('');
+  const [newMcpUrl, setNewMcpUrl] = useState('');
+  const [newMcpPrefix, setNewMcpPrefix] = useState('');
+  const [newMcpTimeoutMs, setNewMcpTimeoutMs] = useState('15000');
+  const [newMcpHeadersText, setNewMcpHeadersText] = useState('');
+  const [savingMcp, setSavingMcp] = useState(false);
+  const [syncingMcpId, setSyncingMcpId] = useState<string | null>(null);
+  const [mcpDiscoveredTools, setMcpDiscoveredTools] = useState<Record<string, MCPToolSummary[]>>({});
+  const [editingMcpId, setEditingMcpId] = useState<string | null>(null);
+  const [editMcpName, setEditMcpName] = useState('');
+  const [editMcpUrl, setEditMcpUrl] = useState('');
+  const [editMcpPrefix, setEditMcpPrefix] = useState('');
+  const [editMcpTimeoutMs, setEditMcpTimeoutMs] = useState('15000');
+  const [editMcpHeadersText, setEditMcpHeadersText] = useState('');
 
   // Add / Edit Alias state
   const [showAddGroup, setShowAddGroup] = useState(false);
@@ -271,7 +296,7 @@ export default function App() {
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      if (models.length > 1) {
+      if (models.length > 1 && newProvType !== 'gemini') {
         await onboardBatchModels({
           providerName: newProvName || newProvPreset,
           baseUrl: newProvUrl,
@@ -279,21 +304,145 @@ export default function App() {
           models: models.map((id) => ({ id })),
         });
       } else {
-        const modelId = models[0] || 'default-model';
-        await createGatewayRoute({
-          provider: newProvName || newProvPreset,
-          modelId,
-          upstreamModel: modelId,
-          baseUrl: newProvUrl,
-          rawApiKey: newProvKey,
-          providerType: 'openai-compatible',
-        });
+        const list = models.length > 0 ? models : ['default-model'];
+        for (let i = 0; i < list.length; i++) {
+          const modelId = list[i];
+          await createGatewayRoute({
+            provider: newProvName || newProvPreset,
+            modelId,
+            upstreamModel: modelId,
+            baseUrl: newProvUrl,
+            rawApiKey: newProvKey,
+            providerType: newProvType,
+          });
+        }
       }
       setShowAddProvider(false);
       setNewProvKey('');
       await loadState();
     } catch (err) {
       setApiError(err instanceof Error ? err.message : 'Failed to onboard provider routes');
+    }
+  };
+
+  const parseHeaderLines = (raw: string): Record<string, string> | undefined => {
+    const trimmed = raw.trim();
+    if (!trimmed) return undefined;
+    if (trimmed.startsWith('{')) {
+      const parsed = JSON.parse(trimmed);
+      const out: Record<string, string> = {};
+      for (const [k, v] of Object.entries(parsed || {})) {
+        if (k.trim() && String(v).trim()) out[k.trim()] = String(v).trim();
+      }
+      return Object.keys(out).length > 0 ? out : undefined;
+    }
+    const out: Record<string, string> = {};
+    for (const line of trimmed.split('\n')) {
+      const idx = line.indexOf(':');
+      if (idx <= 0) continue;
+      const k = line.slice(0, idx).trim();
+      const v = line.slice(idx + 1).trim();
+      if (k && v) out[k] = v;
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
+
+  const handleCreateMCPServer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingMcp(true);
+    try {
+      const headers = parseHeaderLines(newMcpHeadersText);
+      await createMCPServer({
+        name: newMcpName.trim(),
+        url: newMcpUrl.trim(),
+        toolPrefix: newMcpPrefix.trim() || undefined,
+        timeoutMs: Number(newMcpTimeoutMs) || 15000,
+        enabled: true,
+        headers,
+      });
+      setShowAddMCP(false);
+      setNewMcpName('');
+      setNewMcpUrl('');
+      setNewMcpPrefix('');
+      setNewMcpTimeoutMs('15000');
+      setNewMcpHeadersText('');
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to register MCP server');
+    } finally {
+      setSavingMcp(false);
+    }
+  };
+
+  const startEditMCPServer = (srv: MCPServerItem) => {
+    setEditingMcpId(srv.id);
+    setEditMcpName(srv.name);
+    setEditMcpUrl(srv.url);
+    setEditMcpPrefix(srv.toolPrefix || '');
+    setEditMcpTimeoutMs(String(srv.timeoutMs || 15000));
+    setEditMcpHeadersText('');
+  };
+
+  const handleSaveEditMCPServer = async (id: string, clearHeaders = false) => {
+    setSavingMcp(true);
+    try {
+      const patch: Parameters<typeof patchMCPServer>[1] = {
+        name: editMcpName.trim(),
+        url: editMcpUrl.trim(),
+        toolPrefix: editMcpPrefix.trim(),
+        timeoutMs: Number(editMcpTimeoutMs) || 15000,
+      };
+      if (clearHeaders) {
+        patch.headers = null;
+      } else if (editMcpHeadersText.trim()) {
+        patch.headers = parseHeaderLines(editMcpHeadersText) ?? null;
+      }
+      await patchMCPServer(id, patch);
+      setEditingMcpId(null);
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to update MCP server');
+    } finally {
+      setSavingMcp(false);
+    }
+  };
+
+  const handleToggleMCPServer = async (srv: MCPServerItem) => {
+    try {
+      await patchMCPServer(srv.id, { enabled: !srv.enabled });
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to toggle MCP server');
+    }
+  };
+
+  const handleRefreshMCPServer = async (id: string) => {
+    setSyncingMcpId(id);
+    try {
+      const res = await refreshMCPServer(id);
+      if (res.tools) {
+        setMcpDiscoveredTools((prev) => ({ ...prev, [id]: res.tools || [] }));
+      }
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to sync MCP server tools');
+      await loadState();
+    } finally {
+      setSyncingMcpId(null);
+    }
+  };
+
+  const handleDeleteMCPServer = async (id: string) => {
+    try {
+      await deleteMCPServer(id);
+      setMcpDiscoveredTools((prev) => {
+        const next = { ...prev };
+        delete next[id];
+        return next;
+      });
+      await loadState();
+    } catch (err) {
+      setApiError(err instanceof Error ? err.message : 'Failed to delete MCP server');
     }
   };
 
@@ -1018,15 +1167,30 @@ export default function App() {
                   onSubmit={handleAddProvider}
                   className="bg-[#151821] border border-sky-500/40 rounded-xl p-4 space-y-4"
                 >
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
                     <span className="text-sm font-semibold text-zinc-100">Add Provider Preset or Custom Endpoint</span>
-                    <button
-                      type="button"
-                      onClick={() => setShowAddProvider(false)}
-                      className="text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer"
-                    >
-                      Cancel
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setNewProvPreset('google-gemini');
+                          setNewProvName('Google AI Studio');
+                          setNewProvType('gemini');
+                          setNewProvUrl('https://generativelanguage.googleapis.com/v1beta');
+                          setNewProvModels('gemini-2.5-pro, gemini-2.5-flash');
+                        }}
+                        className="text-[11px] px-2.5 py-1 rounded-md bg-emerald-500/15 border border-emerald-500/30 text-emerald-300 hover:bg-emerald-500/25 cursor-pointer"
+                      >
+                        Quick-fill Native Gemini
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddProvider(false)}
+                        className="text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
                   </div>
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                     <div>
@@ -1065,7 +1229,18 @@ export default function App() {
                         className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-200"
                       />
                     </div>
-                    <div className="md:col-span-2">
+                    <div>
+                      <label className="block text-xs text-zinc-400 mb-1">Provider Protocol</label>
+                      <select
+                        value={newProvType}
+                        onChange={(e) => setNewProvType(e.target.value as 'openai-compatible' | 'gemini')}
+                        className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-200"
+                      >
+                        <option value="openai-compatible">openai-compatible (/chat/completions)</option>
+                        <option value="gemini">gemini (Native Google Gemini v1beta REST/SSE)</option>
+                      </select>
+                    </div>
+                    <div>
                       <label className="block text-xs text-zinc-400 mb-1">Models (comma-separated)</label>
                       <input
                         value={newProvModels}
@@ -2288,6 +2463,385 @@ export default function App() {
               </div>
             </div>
           )}
+
+          {/* ==================== MCP GATEWAY VIEW ==================== */}
+          {view === 'mcp' && (() => {
+            const mcpServers = state.mcpServers || [];
+            const mcpEndpoint = `${state.gatewayUrl.replace(/\/+$/, '')}/mcp`;
+            const totalCachedTools = mcpServers.reduce((acc, s) => acc + (s.enabled ? s.cachedToolCount || 0 : 0), 0);
+            const enabledCount = mcpServers.filter((s) => s.enabled).length;
+            const clientSnippet = JSON.stringify(
+              {
+                mcpServers: {
+                  switchyard: {
+                    type: 'streamable-http',
+                    url: mcpEndpoint,
+                    headers: {
+                      Authorization: 'Bearer sk-portal-YOUR_TOKEN',
+                    },
+                  },
+                },
+              },
+              null,
+              2
+            );
+            return (
+              <div className="space-y-6">
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div>
+                    <h1 className="text-base font-semibold text-zinc-100">MCP Gateway (Streamable HTTP)</h1>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Aggregate multiple upstream MCP servers behind one Switchyard endpoint with client token auth, automatic tool namespacing (<code className="text-sky-300">prefix__tool</code>), and encrypted upstream headers.
+                    </p>
+                  </div>
+                  <button
+                    onClick={() => setShowAddMCP(!showAddMCP)}
+                    className="flex items-center gap-1.5 text-xs px-3 py-1.5 rounded-lg bg-sky-500 text-zinc-950 font-semibold hover:bg-sky-400 cursor-pointer"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    Add MCP Server
+                  </button>
+                </div>
+
+                {/* Unified Endpoint & Client Config Banner */}
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                  <div className="lg:col-span-2 bg-[#13161d] border border-zinc-800/80 rounded-xl p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <div className="flex items-center gap-2">
+                        <Plug className="w-4 h-4 text-sky-400" />
+                        <span className="text-sm font-semibold text-zinc-100">Unified Client Endpoint</span>
+                      </div>
+                      <div className="flex items-center gap-2 text-[11px] font-mono">
+                        <span className="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">
+                          {enabledCount}/{mcpServers.length} enabled
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                          {totalCachedTools} cached tools
+                        </span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <code className="flex-1 bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-2 text-xs font-mono text-sky-300 truncate">
+                        POST {mcpEndpoint}
+                      </code>
+                      <button
+                        onClick={() => copyText(mcpEndpoint, 'mcp-endpoint')}
+                        className="px-3 py-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-xs text-zinc-200 flex items-center gap-1.5 cursor-pointer shrink-0"
+                      >
+                        {copiedText === 'mcp-endpoint' ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                        Copy URL
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-zinc-400">
+                      Authenticate MCP clients with any active Switchyard Client Token via <code className="text-zinc-300">Authorization: Bearer sk-portal-*</code> or <code className="text-zinc-300">X-API-Key</code>. Supports JSON-RPC 2.0 over JSON and SSE upstreams.
+                    </p>
+                  </div>
+
+                  <div className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4 space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-zinc-200">Claude / Cursor / Roo Snippet</span>
+                      <button
+                        onClick={() => copyText(clientSnippet, 'mcp-snippet')}
+                        className="text-[11px] text-sky-400 hover:text-sky-300 flex items-center gap-1 cursor-pointer"
+                      >
+                        {copiedText === 'mcp-snippet' ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                        Copy JSON
+                      </button>
+                    </div>
+                    <pre className="bg-[#0e1015] border border-zinc-800 rounded-lg p-2.5 text-[10px] font-mono text-zinc-300 overflow-x-auto leading-relaxed">
+                      {clientSnippet}
+                    </pre>
+                  </div>
+                </div>
+
+                {/* Add MCP Server Form */}
+                {showAddMCP && (
+                  <form
+                    onSubmit={handleCreateMCPServer}
+                    className="bg-[#151821] border border-sky-500/40 rounded-xl p-4 space-y-4"
+                  >
+                    <div className="flex items-center justify-between">
+                      <span className="text-sm font-semibold text-zinc-100">Register Upstream MCP Server</span>
+                      <button
+                        type="button"
+                        onClick={() => setShowAddMCP(false)}
+                        className="text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-xs text-zinc-400 mb-1">Server Name</label>
+                        <input
+                          value={newMcpName}
+                          onChange={(e) => setNewMcpName(e.target.value)}
+                          placeholder="GitHub MCP"
+                          className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs text-zinc-200"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-zinc-400 mb-1">Streamable HTTP URL</label>
+                        <input
+                          value={newMcpUrl}
+                          onChange={(e) => setNewMcpUrl(e.target.value)}
+                          placeholder="https://mcp.example.com/mcp"
+                          className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-200"
+                          required
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-zinc-400 mb-1">Tool Prefix (optional, defaults to name)</label>
+                        <input
+                          value={newMcpPrefix}
+                          onChange={(e) => setNewMcpPrefix(e.target.value)}
+                          placeholder="gh"
+                          className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-200"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs text-zinc-400 mb-1">Timeout (ms)</label>
+                        <input
+                          type="number"
+                          min={1000}
+                          max={120000}
+                          value={newMcpTimeoutMs}
+                          onChange={(e) => setNewMcpTimeoutMs(e.target.value)}
+                          className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-200"
+                        />
+                      </div>
+                      <div className="md:col-span-2">
+                        <label className="block text-xs text-zinc-400 mb-1">
+                          Upstream Auth Headers (optional, encrypted at rest — one <code className="text-zinc-300">Header: Value</code> per line or JSON object)
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={newMcpHeadersText}
+                          onChange={(e) => setNewMcpHeadersText(e.target.value)}
+                          placeholder={'Authorization: Bearer ghp_...\nX-Workspace-Id: team-1'}
+                          className="w-full bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-200"
+                        />
+                      </div>
+                    </div>
+                    <div className="flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={savingMcp}
+                        className="text-xs px-4 py-1.5 rounded-lg bg-sky-500 text-zinc-950 font-semibold hover:bg-sky-400 disabled:opacity-50 cursor-pointer"
+                      >
+                        {savingMcp ? 'Saving…' : 'Save MCP Server'}
+                      </button>
+                    </div>
+                  </form>
+                )}
+
+                {/* Registered MCP Servers List */}
+                {mcpServers.length === 0 ? (
+                  <div className="bg-[#13161d] border border-dashed border-zinc-800 rounded-xl p-8 text-center space-y-2">
+                    <Plug className="w-6 h-6 text-zinc-500 mx-auto" />
+                    <div className="text-sm font-medium text-zinc-300">No upstream MCP servers registered yet</div>
+                    <p className="text-xs text-zinc-500 max-w-md mx-auto">
+                      Add any Streamable HTTP MCP server above. Switchyard will automatically handshake, cache its tool schema under <code className="text-zinc-300">prefix__tool</code>, and route <code className="text-zinc-300">tools/call</code> requests.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-3">
+                    {mcpServers.map((srv) => {
+                      const isEditing = editingMcpId === srv.id;
+                      const isSyncing = syncingMcpId === srv.id;
+                      const discovered = mcpDiscoveredTools[srv.id] || [];
+                      return (
+                        <div
+                          key={srv.id}
+                          className="bg-[#13161d] border border-zinc-800/80 rounded-xl p-4 space-y-3"
+                        >
+                          <div className="flex items-start justify-between gap-3 flex-wrap">
+                            <div className="space-y-1 min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <span className="text-sm font-semibold text-zinc-100">{srv.name}</span>
+                                <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-sky-500/15 text-sky-300 border border-sky-500/30">
+                                  {srv.effectivePrefix ? `${srv.effectivePrefix}__*` : 'no-prefix'}
+                                </span>
+                                <span
+                                  className={`text-[11px] px-2 py-0.5 rounded border font-medium ${
+                                    srv.enabled
+                                      ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                      : 'bg-zinc-800 text-zinc-400 border-zinc-700'
+                                  }`}
+                                >
+                                  {srv.enabled ? 'Enabled' : 'Disabled'}
+                                </span>
+                                {srv.hasHeaders && (
+                                  <span className="text-[11px] px-2 py-0.5 rounded bg-amber-500/10 text-amber-300 border border-amber-500/30 flex items-center gap-1">
+                                    <Lock className="w-3 h-3" />
+                                    Encrypted headers
+                                  </span>
+                                )}
+                                <span className="text-[11px] font-mono text-zinc-400">
+                                  {srv.cachedToolCount} tool(s) · {srv.timeoutMs}ms
+                                </span>
+                              </div>
+                              <div className="text-xs font-mono text-zinc-400 break-all">{srv.url}</div>
+                              {srv.lastSyncedAt && (
+                                <div className="text-[11px] text-zinc-500">
+                                  Last synced: {new Date(srv.lastSyncedAt).toLocaleString()}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                              <button
+                                onClick={() => handleRefreshMCPServer(srv.id)}
+                                disabled={isSyncing}
+                                className="text-xs px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-sky-300 flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                              >
+                                <RefreshCw className={`w-3.5 h-3.5 ${isSyncing ? 'animate-spin' : ''}`} />
+                                {isSyncing ? 'Syncing…' : 'Sync Tools'}
+                              </button>
+                              <button
+                                onClick={() => (isEditing ? setEditingMcpId(null) : startEditMCPServer(srv))}
+                                className="text-xs px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 cursor-pointer"
+                              >
+                                {isEditing ? 'Close' : 'Edit'}
+                              </button>
+                              <button
+                                onClick={() => handleToggleMCPServer(srv)}
+                                className="text-xs px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-300 cursor-pointer"
+                              >
+                                {srv.enabled ? 'Disable' : 'Enable'}
+                              </button>
+                              <button
+                                onClick={() => handleDeleteMCPServer(srv.id)}
+                                title="Delete MCP server"
+                                className="text-xs p-1.5 rounded-lg bg-zinc-800 hover:bg-rose-500/20 text-zinc-400 hover:text-rose-300 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+
+                          {srv.lastError && (
+                            <div className="bg-rose-500/10 border border-rose-500/30 rounded-lg px-3 py-2 text-xs font-mono text-rose-300 break-all">
+                              Last sync error: {srv.lastError}
+                            </div>
+                          )}
+
+                          {discovered.length > 0 && (
+                            <div className="bg-[#0e1015] border border-zinc-800 rounded-lg p-3 space-y-2">
+                              <div className="text-[11px] uppercase tracking-wider text-zinc-500 font-semibold">
+                                Discovered Tools ({discovered.length})
+                              </div>
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                {discovered.map((t) => (
+                                  <div
+                                    key={t.name}
+                                    className="bg-[#13161d] border border-zinc-800/80 rounded-lg px-2.5 py-2 space-y-0.5"
+                                  >
+                                    <div className="text-xs font-mono text-emerald-300 break-all">
+                                      {srv.effectivePrefix ? `${srv.effectivePrefix}__${t.name}` : t.name}
+                                    </div>
+                                    {t.description && (
+                                      <div className="text-[11px] text-zinc-400 line-clamp-2">{t.description}</div>
+                                    )}
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          )}
+
+                          {isEditing && (
+                            <div className="bg-[#0e1015] border border-sky-500/30 rounded-lg p-3 space-y-3">
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                <div>
+                                  <label className="block text-[11px] text-zinc-400 mb-1">Server Name</label>
+                                  <input
+                                    value={editMcpName}
+                                    onChange={(e) => setEditMcpName(e.target.value)}
+                                    className="w-full bg-[#13161d] border border-zinc-800 rounded px-2.5 py-1.5 text-xs text-zinc-200"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] text-zinc-400 mb-1">Streamable HTTP URL</label>
+                                  <input
+                                    value={editMcpUrl}
+                                    onChange={(e) => setEditMcpUrl(e.target.value)}
+                                    className="w-full bg-[#13161d] border border-zinc-800 rounded px-2.5 py-1.5 text-xs font-mono text-zinc-200"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] text-zinc-400 mb-1">Tool Prefix</label>
+                                  <input
+                                    value={editMcpPrefix}
+                                    onChange={(e) => setEditMcpPrefix(e.target.value)}
+                                    className="w-full bg-[#13161d] border border-zinc-800 rounded px-2.5 py-1.5 text-xs font-mono text-zinc-200"
+                                  />
+                                </div>
+                                <div>
+                                  <label className="block text-[11px] text-zinc-400 mb-1">Timeout (ms)</label>
+                                  <input
+                                    type="number"
+                                    min={1000}
+                                    max={120000}
+                                    value={editMcpTimeoutMs}
+                                    onChange={(e) => setEditMcpTimeoutMs(e.target.value)}
+                                    className="w-full bg-[#13161d] border border-zinc-800 rounded px-2.5 py-1.5 text-xs font-mono text-zinc-200"
+                                  />
+                                </div>
+                                <div className="md:col-span-2">
+                                  <label className="block text-[11px] text-zinc-400 mb-1">
+                                    Replace Auth Headers (leave blank to keep existing encrypted headers)
+                                  </label>
+                                  <textarea
+                                    rows={2}
+                                    value={editMcpHeadersText}
+                                    onChange={(e) => setEditMcpHeadersText(e.target.value)}
+                                    placeholder="Authorization: Bearer ..."
+                                    className="w-full bg-[#13161d] border border-zinc-800 rounded px-2.5 py-1.5 text-xs font-mono text-zinc-200"
+                                  />
+                                </div>
+                              </div>
+                              <div className="flex items-center justify-between gap-2">
+                                {srv.hasHeaders ? (
+                                  <button
+                                    type="button"
+                                    disabled={savingMcp}
+                                    onClick={() => handleSaveEditMCPServer(srv.id, true)}
+                                    className="text-xs px-2.5 py-1 rounded bg-rose-500/15 text-rose-300 border border-rose-500/30 hover:bg-rose-500/25 cursor-pointer"
+                                  >
+                                    Clear Stored Headers
+                                  </button>
+                                ) : (
+                                  <span />
+                                )}
+                                <div className="flex items-center gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingMcpId(null)}
+                                    className="text-xs px-3 py-1 rounded bg-zinc-800 text-zinc-300 cursor-pointer"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={savingMcp}
+                                    onClick={() => handleSaveEditMCPServer(srv.id, false)}
+                                    className="text-xs px-3 py-1 rounded bg-sky-500 text-zinc-950 font-semibold cursor-pointer"
+                                  >
+                                    {savingMcp ? 'Saving…' : 'Save Changes'}
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
 
           {/* ==================== LIBRARY VIEW ==================== */}
           {view === 'library' && (
