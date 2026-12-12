@@ -9,6 +9,8 @@ import type {
   QuotaForecastEntry,
   AgentSessionItem,
   MaskingRecord,
+  MCPServerItem,
+  MCPToolSummary,
   ProviderItem,
   RoutingGroup,
   SubscriptionAccount,
@@ -189,7 +191,7 @@ export interface GoOverviewResponse {
 }
 
 export async function fetchSwitchyardState(): Promise<SwitchyardState> {
-  const [overview, kaggleStatus, costSummary, diagnostics] = await Promise.all([
+  const [overview, kaggleStatus, costSummary, diagnostics, mcpResp] = await Promise.all([
     gatewayFetch<GoOverviewResponse>('/api/gateway/overview?logLimit=200'),
     gatewayFetch<{
       enabled?: boolean;
@@ -200,6 +202,7 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
     }>('/api/gateway/kaggle/refresh-status').catch(() => null),
     gatewayFetch<CostSummaryState>('/api/gateway/cost/summary?range=all').catch(() => null),
     gatewayFetch<GatewayDiagnosticsState>('/api/gateway/diagnostics').catch(() => null),
+    gatewayFetch<{ servers?: MCPServerItem[] }>('/api/gateway/mcp/servers').catch(() => ({ servers: [] })),
   ]);
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'http://127.0.0.1:3000';
@@ -425,6 +428,7 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
     quotaForecasts: overview.quotaForecasts || [],
     costSummary,
     diagnostics,
+    mcpServers: mcpResp?.servers || [],
     profiles,
     agents,
     providers,
@@ -681,6 +685,55 @@ export async function onboardBatchModels(payload: {
 
 export async function runCatalogWatchNow(): Promise<CatalogWatchState> {
   return gatewayFetch<CatalogWatchState>('/api/gateway/catalog-watch/run', {
+    method: 'POST',
+  });
+}
+
+export async function createMCPServer(payload: {
+  name: string;
+  url: string;
+  toolPrefix?: string;
+  timeoutMs?: number;
+  enabled?: boolean;
+  headers?: Record<string, string>;
+}): Promise<MCPServerItem> {
+  return gatewayFetch<MCPServerItem>('/api/gateway/mcp/servers', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function patchMCPServer(
+  id: string,
+  patch: {
+    name?: string;
+    url?: string;
+    toolPrefix?: string;
+    timeoutMs?: number;
+    enabled?: boolean;
+    headers?: Record<string, string> | null;
+  }
+): Promise<MCPServerItem> {
+  return gatewayFetch<MCPServerItem>(`/api/gateway/mcp/servers/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function deleteMCPServer(id: string): Promise<void> {
+  await gatewayFetch(`/api/gateway/mcp/servers/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+}
+
+export async function refreshMCPServer(id: string): Promise<{
+  ok: boolean;
+  server: MCPServerItem;
+  toolCount: number;
+  tools?: MCPToolSummary[];
+  error?: string;
+}> {
+  return gatewayFetch(`/api/gateway/mcp/servers/${encodeURIComponent(id)}/refresh`, {
     method: 'POST',
   });
 }
