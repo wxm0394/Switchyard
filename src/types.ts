@@ -139,6 +139,7 @@ export interface RoutingGroup {
   aggregatorModels?: string[];
   swarmMaxProposers?: number;
   raceHedgeDelayMs?: number;
+  reasoningEffort?: string;
   members: string[];
   rules: RoutingRule[];
   adaptiveWeights?: AdaptiveRouteWeight[];

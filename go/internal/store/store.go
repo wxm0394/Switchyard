@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS model_aliases (
   description TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')),
   mode TEXT NOT NULL DEFAULT 'single', aggregator_models_json TEXT,
   swarm_max_proposers INTEGER NOT NULL DEFAULT 5,
-  race_hedge_delay_ms INTEGER NOT NULL DEFAULT 0);
+  race_hedge_delay_ms INTEGER NOT NULL DEFAULT 0,
+  reasoning_effort TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS mcp_servers (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL,
   headers_encrypted TEXT NOT NULL DEFAULT '', tool_prefix TEXT NOT NULL DEFAULT '',
@@ -106,6 +107,7 @@ ALTER TABLE model_aliases ADD COLUMN aggregator_models_json TEXT;
 ALTER TABLE model_aliases ADD COLUMN swarm_max_proposers INTEGER NOT NULL DEFAULT 5;
 ALTER TABLE model_aliases ADD COLUMN race_hedge_delay_ms INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE provider_keys ADD COLUMN rpm_limit INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE model_aliases ADD COLUMN reasoning_effort TEXT NOT NULL DEFAULT '';
 `
 
 type Alias struct {
@@ -118,6 +120,7 @@ type Alias struct {
 	AggregatorModels  []string
 	SwarmMaxProposers int
 	RaceHedgeDelayMs  int
+	ReasoningEffort   string
 }
 
 // KaggleState mirrors the kaggle_refresh_state table (Node db.ts).

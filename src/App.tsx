@@ -131,6 +131,7 @@ export default function App() {
   const [newGroupAggregators, setNewGroupAggregators] = useState('');
   const [newGroupMaxProposers, setNewGroupMaxProposers] = useState('4');
   const [newGroupHedgeDelayMs, setNewGroupHedgeDelayMs] = useState('0');
+  const [newGroupReasoningEffort, setNewGroupReasoningEffort] = useState('');
 
   const [editingAliasId, setEditingAliasId] = useState<string | null>(null);
   const [editAliasTargets, setEditAliasTargets] = useState('');
@@ -138,6 +139,7 @@ export default function App() {
   const [editAliasAggregators, setEditAliasAggregators] = useState('');
   const [editAliasMaxProposers, setEditAliasMaxProposers] = useState('4');
   const [editAliasHedgeDelayMs, setEditAliasHedgeDelayMs] = useState('0');
+  const [editAliasReasoningEffort, setEditAliasReasoningEffort] = useState('');
   const [savingAlias, setSavingAlias] = useState(false);
 
   // Per-key RPM limit inline edit state
@@ -550,6 +552,7 @@ export default function App() {
         aggregatorModels: newGroupMode !== 'single' ? aggregators : [],
         swarmMaxProposers: newGroupMode !== 'single' ? maxProposers : undefined,
         raceHedgeDelayMs: newGroupMode === 'race' ? hedgeDelayMs : undefined,
+        reasoningEffort: newGroupReasoningEffort || undefined,
       });
       setShowAddGroup(false);
       setNewGroupName('');
@@ -571,6 +574,7 @@ export default function App() {
     setEditAliasAggregators((g.aggregatorModels || []).join(', '));
     setEditAliasMaxProposers(String(g.swarmMaxProposers ?? 4));
     setEditAliasHedgeDelayMs(String(g.raceHedgeDelayMs ?? 0));
+    setEditAliasReasoningEffort(g.reasoningEffort || '');
   };
 
   const handleSaveAlias = async (e: React.FormEvent, aliasId: string) => {
@@ -593,6 +597,7 @@ export default function App() {
         aggregatorModels: editAliasMode !== 'single' ? aggregatorModels : [],
         swarmMaxProposers,
         raceHedgeDelayMs,
+        reasoningEffort: editAliasReasoningEffort,
       });
       setEditingAliasId(null);
       await loadState();
@@ -1692,6 +1697,23 @@ export default function App() {
                       )}
                     </div>
                   )}
+                  <div>
+                    <label className="block text-xs text-zinc-400 mb-1">
+                      Default Reasoning Effort (curbs overthinking unless client overrides)
+                    </label>
+                    <select
+                      value={newGroupReasoningEffort}
+                      onChange={(e) => setNewGroupReasoningEffort(e.target.value)}
+                      className="w-full md:w-64 bg-[#0e1015] border border-zinc-800 rounded-lg px-3 py-1.5 text-xs font-mono text-zinc-200"
+                    >
+                      <option value="">Inherit / Unset (model default)</option>
+                      <option value="none">none (disable thinking)</option>
+                      <option value="minimal">minimal</option>
+                      <option value="low">low (recommended for coder)</option>
+                      <option value="medium">medium</option>
+                      <option value="high">high (deep reasoning)</option>
+                    </select>
+                  </div>
                   <div className="flex justify-end gap-2">
                     <button
                       type="button"
@@ -1739,6 +1761,11 @@ export default function App() {
                         >
                           mode: {aliasMode}
                         </span>
+                        {g.reasoningEffort && (
+                          <span className="text-xs px-2 py-0.5 rounded font-mono border bg-emerald-500/15 border-emerald-500/40 text-emerald-300">
+                            effort: {g.reasoningEffort}
+                          </span>
+                        )}
                         {g.aliasId && (
                           <button
                             onClick={() => (isEditing ? setEditingAliasId(null) : startEditAlias(g))}
@@ -1779,6 +1806,21 @@ export default function App() {
                               className="w-full bg-[#13161d] border border-zinc-700 rounded px-2 py-1 text-xs font-mono text-zinc-200"
                             />
                           </div>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-zinc-400 mb-1">Default Reasoning Effort</label>
+                          <select
+                            value={editAliasReasoningEffort}
+                            onChange={(e) => setEditAliasReasoningEffort(e.target.value)}
+                            className="w-full bg-[#13161d] border border-zinc-700 rounded px-2 py-1 text-xs font-mono text-zinc-200"
+                          >
+                            <option value="">Inherit / Unset</option>
+                            <option value="none">none</option>
+                            <option value="minimal">minimal</option>
+                            <option value="low">low</option>
+                            <option value="medium">medium</option>
+                            <option value="high">high</option>
+                          </select>
                         </div>
                         <div>
                           <label className="block text-[11px] text-zinc-400 mb-1">Target Models (comma-separated)</label>

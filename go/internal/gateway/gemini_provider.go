@@ -204,6 +204,24 @@ func openAIToGeminiRequest(origBody []byte) ([]byte, error) {
 			genCfg["responseMimeType"] = "application/json"
 		}
 	}
+	// Map explicit thinking_budget_tokens or OpenAI reasoning_effort into
+	// native Gemini thinkingConfig.thinkingBudget.
+	if bt, ok := raw["thinking_budget_tokens"].(float64); ok && bt >= 0 {
+		genCfg["thinkingConfig"] = map[string]interface{}{"thinkingBudget": int(bt)}
+	} else if eff := strings.ToLower(strings.TrimSpace(stringVal(raw["reasoning_effort"]))); eff != "" {
+		switch eff {
+		case "none":
+			genCfg["thinkingConfig"] = map[string]interface{}{"thinkingBudget": 0}
+		case "minimal":
+			genCfg["thinkingConfig"] = map[string]interface{}{"thinkingBudget": 512}
+		case "low":
+			genCfg["thinkingConfig"] = map[string]interface{}{"thinkingBudget": 1024}
+		case "medium":
+			genCfg["thinkingConfig"] = map[string]interface{}{"thinkingBudget": 4096}
+		case "high":
+			genCfg["thinkingConfig"] = map[string]interface{}{"thinkingBudget": 16384}
+		}
+	}
 	if len(genCfg) > 0 {
 		out["generationConfig"] = genCfg
 	}

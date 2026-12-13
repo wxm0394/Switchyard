@@ -757,6 +757,27 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 	//   - vision/images (candidates may not all be vision-capable)
 	//   - Anthropic format (parallel modes return OpenAI-format JSON)
 	// Note: explicitPin != "" and actPool == true never populate resolvedAlias.
+	// Alias-level default reasoning_effort: curb runaway overthinking on
+	// pools like coder unless the client explicitly specified an effort.
+	defaultEffort := ""
+	if resolvedAlias != nil && isValidReasoningEffort(resolvedAlias.ReasoningEffort) {
+		defaultEffort = resolvedAlias.ReasoningEffort
+	} else if actPool {
+		if a, ok := aliasByName["act"]; ok && isValidReasoningEffort(a.ReasoningEffort) {
+			defaultEffort = a.ReasoningEffort
+		} else if c, ok := aliasByName["coder"]; ok && isValidReasoningEffort(c.ReasoningEffort) {
+			defaultEffort = c.ReasoningEffort
+		}
+	}
+	if existing := strings.ToLower(strings.TrimSpace(stringVal(raw["reasoning_effort"]))); existing != "" {
+		w.Header().Set("X-Gateway-Reasoning-Effort", existing)
+	} else if defaultEffort != "" {
+		raw["reasoning_effort"] = defaultEffort
+		if nb, err := json.Marshal(raw); err == nil {
+			bodyBytes = nb
+		}
+		w.Header().Set("X-Gateway-Reasoning-Effort", defaultEffort)
+	}
 	if resolvedAlias != nil && (resolvedAlias.Mode == "swarm" || resolvedAlias.Mode == "race") {
 		hdrName := "x-gateway-" + resolvedAlias.Mode
 		if toolsLen > 0 {
@@ -1448,6 +1469,7 @@ func (g *Gateway) callUpstream(cand scheduler.Candidate, origBody []byte, raw ma
 		reqBody["model"] = cand.Route.UpstreamModel
 		// Remove gateway-only fields if present.
 		delete(reqBody, "metadata")
+		delete(reqBody, "thinking_budget_tokens")
 		// Streaming: ask the upstream for a usage chunk, so cost tracking
 		// (and the billed-token count) use the real split instead of the
 		// prompt estimate. The Anthropic path already does this in
@@ -1639,4 +1661,13 @@ func intQuery(r *http.Request, name string, def, min, max int) int {
 		return max
 	}
 	return n
+}
+
+func isValidReasoningEffort(v string) bool {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "none", "minimal", "low", "medium", "high":
+		return true
+	default:
+		return false
+	}
 }

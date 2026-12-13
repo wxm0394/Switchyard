@@ -162,7 +162,7 @@ func (g *Gateway) handleOverview(w http.ResponseWriter, r *http.Request) {
 			}
 			targetDetails = append(targetDetails, map[string]interface{}{"modelId": tm, "upstreamModel": found.UpstreamModel, "privateOnly": found.PrivateOnly, "exists": true, "routeId": found.ID, "effectiveState": eff, "verificationStatus": ver, "reliabilityScore": found.ReliabilityScore, "successCount": metrics.SuccessCount, "failureCount": metrics.FailureCount, "latencyP50": metrics.LatencyP50, "latencyP95": metrics.LatencyP95, "providerName": k.Name, "keyMask": k.KeyMask, "keyState": k.KeyState, "dailyTokenLimit": quota.DailyTokenLimit, "billedTokensToday": quota.BilledTokensToday, "quotaRemaining": quotaRemaining, "quotaExhausted": quotaExhausted, "schedulerScore": score, "schedulerBreakdown": bd})
 		}
-		aliasOut = append(aliasOut, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt, "poolStatus": ev.PoolStatus, "missingTargets": ev.Missing, "failedTargets": ev.Failed, "verifiedTargets": ev.Verified, "untestedTargets": ev.Untested, "isActive": len(ev.Verified)+len(ev.Untested) > 0, "callableCount": len(ev.Verified) + len(ev.Untested), "targetDetails": targetDetails, "nextTarget": nil, "nextTargetUpstreamModel": nil, "mode": a.Mode, "aggregatorModels": a.AggregatorModels, "swarmMaxProposers": a.SwarmMaxProposers, "raceHedgeDelayMs": a.RaceHedgeDelayMs})
+		aliasOut = append(aliasOut, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt, "poolStatus": ev.PoolStatus, "missingTargets": ev.Missing, "failedTargets": ev.Failed, "verifiedTargets": ev.Verified, "untestedTargets": ev.Untested, "isActive": len(ev.Verified)+len(ev.Untested) > 0, "callableCount": len(ev.Verified) + len(ev.Untested), "targetDetails": targetDetails, "nextTarget": nil, "nextTargetUpstreamModel": nil, "mode": a.Mode, "aggregatorModels": a.AggregatorModels, "swarmMaxProposers": a.SwarmMaxProposers, "raceHedgeDelayMs": a.RaceHedgeDelayMs, "reasoningEffort": a.ReasoningEffort})
 	}
 	routesOut := []interface{}{}
 	for _, rt := range routes {
@@ -696,7 +696,7 @@ func (g *Gateway) handleAliases(w http.ResponseWriter, r *http.Request) {
 		out := []interface{}{}
 		for _, a := range aliases {
 			ev := g.evaluatePool(a.TargetModels, routes, keyMap)
-			out = append(out, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt, "poolStatus": ev.PoolStatus, "missingTargets": ev.Missing, "failedTargets": ev.Failed, "verifiedTargets": ev.Verified, "untestedTargets": ev.Untested, "mode": a.Mode, "aggregatorModels": a.AggregatorModels, "swarmMaxProposers": a.SwarmMaxProposers, "raceHedgeDelayMs": a.RaceHedgeDelayMs})
+			out = append(out, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt, "poolStatus": ev.PoolStatus, "missingTargets": ev.Missing, "failedTargets": ev.Failed, "verifiedTargets": ev.Verified, "untestedTargets": ev.Untested, "mode": a.Mode, "aggregatorModels": a.AggregatorModels, "swarmMaxProposers": a.SwarmMaxProposers, "raceHedgeDelayMs": a.RaceHedgeDelayMs, "reasoningEffort": a.ReasoningEffort})
 		}
 		writeJSON(w, 200, out)
 	case http.MethodPost:
@@ -762,9 +762,14 @@ func (g *Gateway) handleAliases(w http.ResponseWriter, r *http.Request) {
 			}
 			hedgeDelay = d
 		}
-		a := store.Alias{ID: id, Alias: strings.TrimSpace(alias), TargetModels: targets, Description: stringVal(body["description"]), CreatedAt: time.Now().Format(time.RFC3339), Mode: mode, AggregatorModels: aggregators, SwarmMaxProposers: maxProposers, RaceHedgeDelayMs: hedgeDelay}
+		reasoningEffort := strings.ToLower(strings.TrimSpace(stringVal(body["reasoningEffort"])))
+		if reasoningEffort != "" && !isValidReasoningEffort(reasoningEffort) {
+			writeJSON(w, 400, map[string]interface{}{"error": "reasoningEffort 只能为空或 none / minimal / low / medium / high"})
+			return
+		}
+		a := store.Alias{ID: id, Alias: strings.TrimSpace(alias), TargetModels: targets, Description: stringVal(body["description"]), CreatedAt: time.Now().Format(time.RFC3339), Mode: mode, AggregatorModels: aggregators, SwarmMaxProposers: maxProposers, RaceHedgeDelayMs: hedgeDelay, ReasoningEffort: reasoningEffort}
 		_ = g.Store.UpsertAlias(a)
-		writeJSON(w, 200, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt, "mode": a.Mode, "aggregatorModels": a.AggregatorModels, "swarmMaxProposers": a.SwarmMaxProposers, "raceHedgeDelayMs": a.RaceHedgeDelayMs})
+		writeJSON(w, 200, map[string]interface{}{"id": a.ID, "alias": a.Alias, "targetModels": a.TargetModels, "description": a.Description, "createdAt": a.CreatedAt, "mode": a.Mode, "aggregatorModels": a.AggregatorModels, "swarmMaxProposers": a.SwarmMaxProposers, "raceHedgeDelayMs": a.RaceHedgeDelayMs, "reasoningEffort": a.ReasoningEffort})
 	default:
 		writeJSON(w, 405, map[string]interface{}{"error": "method not allowed"})
 	}
@@ -841,12 +846,20 @@ func (g *Gateway) handleAliasByID(w http.ResponseWriter, r *http.Request) {
 			}
 			found.RaceHedgeDelayMs = d
 		}
+		if v, ok := body["reasoningEffort"].(string); ok {
+			eff := strings.ToLower(strings.TrimSpace(v))
+			if eff != "" && !isValidReasoningEffort(eff) {
+				writeJSON(w, 400, map[string]interface{}{"error": "reasoningEffort 只能为空或 none / minimal / low / medium / high"})
+				return
+			}
+			found.ReasoningEffort = eff
+		}
 		if found.Mode == "swarm" && len(found.AggregatorModels) == 0 {
 			writeJSON(w, 400, map[string]interface{}{"error": "mode=swarm 时 aggregatorModels 必须非空"})
 			return
 		}
 		_ = g.Store.UpsertAlias(*found)
-		writeJSON(w, 200, map[string]interface{}{"id": found.ID, "alias": found.Alias, "targetModels": found.TargetModels, "description": found.Description, "createdAt": found.CreatedAt, "mode": found.Mode, "aggregatorModels": found.AggregatorModels, "swarmMaxProposers": found.SwarmMaxProposers, "raceHedgeDelayMs": found.RaceHedgeDelayMs})
+		writeJSON(w, 200, map[string]interface{}{"id": found.ID, "alias": found.Alias, "targetModels": found.TargetModels, "description": found.Description, "createdAt": found.CreatedAt, "mode": found.Mode, "aggregatorModels": found.AggregatorModels, "swarmMaxProposers": found.SwarmMaxProposers, "raceHedgeDelayMs": found.RaceHedgeDelayMs, "reasoningEffort": found.ReasoningEffort})
 	case http.MethodDelete:
 		aliases, _ := g.Store.ListAliases()
 		ok := false

@@ -82,17 +82,23 @@ type anthropicToolChoice struct {
 	Name string `json:"name,omitempty"`
 }
 
+type anthropicThinkingConfig struct {
+	Type         string `json:"type"`
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
+}
+
 type anthropicRequest struct {
-	Model         string               `json:"model"`
-	MaxTokens     int                  `json:"max_tokens"`
-	System        json.RawMessage      `json:"system,omitempty"`
-	Messages      []anthropicMessage   `json:"messages"`
-	Tools         []anthropicTool      `json:"tools,omitempty"`
-	ToolChoice    *anthropicToolChoice `json:"tool_choice,omitempty"`
-	Temperature   *float64             `json:"temperature,omitempty"`
-	TopP          *float64             `json:"top_p,omitempty"`
-	StopSequences []string             `json:"stop_sequences,omitempty"`
-	Stream        bool                 `json:"stream"`
+	Model         string                   `json:"model"`
+	MaxTokens     int                      `json:"max_tokens"`
+	System        json.RawMessage          `json:"system,omitempty"`
+	Messages      []anthropicMessage       `json:"messages"`
+	Tools         []anthropicTool          `json:"tools,omitempty"`
+	ToolChoice    *anthropicToolChoice     `json:"tool_choice,omitempty"`
+	Temperature   *float64                 `json:"temperature,omitempty"`
+	TopP          *float64                 `json:"top_p,omitempty"`
+	StopSequences []string                 `json:"stop_sequences,omitempty"`
+	Thinking      *anthropicThinkingConfig `json:"thinking,omitempty"`
+	Stream        bool                     `json:"stream"`
 }
 
 // ---- handler ----
@@ -567,6 +573,28 @@ func translateAnthropicRequest(req *anthropicRequest) (map[string]interface{}, [
 	}
 	if len(req.StopSequences) > 0 {
 		raw["stop"] = req.StopSequences
+	}
+	if req.Thinking != nil {
+		switch strings.ToLower(strings.TrimSpace(req.Thinking.Type)) {
+		case "disabled":
+			raw["reasoning_effort"] = "none"
+			raw["thinking_budget_tokens"] = 0
+		case "enabled", "adaptive":
+			budget := req.Thinking.BudgetTokens
+			switch {
+			case budget > 0 && budget <= 2048:
+				raw["reasoning_effort"] = "low"
+			case budget > 2048 && budget <= 8192:
+				raw["reasoning_effort"] = "medium"
+			case budget > 8192:
+				raw["reasoning_effort"] = "high"
+			default:
+				raw["reasoning_effort"] = "medium"
+			}
+			if budget > 0 {
+				raw["thinking_budget_tokens"] = budget
+			}
+		}
 	}
 	if req.Stream {
 		// Ask the upstream to report usage in the stream so the

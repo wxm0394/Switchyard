@@ -25,6 +25,12 @@ import (
 // will never be killed by a fixed total-request timeout.
 var streamIdleChunkTimeout = 20 * time.Second
 
+// streamMaxPreCommitThinking caps total wall-clock time a streaming candidate
+// may spend emitting reasoning_content/reasoning deltas before producing its
+// first real content or tool_call delta. Prevents runaway thinking loops from
+// resetting the idle watchdog indefinitely without failing over.
+var streamMaxPreCommitThinking = 90 * time.Second
+
 // sharedUpstreamTransport pools connections across upstream calls with a
 // higher per-host idle limit than http.DefaultTransport (which defaults to 2),
 // avoiding repeated TLS handshakes during concurrent streaming or fan-out.
@@ -173,6 +179,7 @@ func (g *Gateway) callUpstreamStream(
 		_ = json.Unmarshal(origBody, &reqBody)
 		reqBody["model"] = cand.Route.UpstreamModel
 		delete(reqBody, "metadata")
+		delete(reqBody, "thinking_budget_tokens")
 		ensureStreamUsage(reqBody)
 		fwd, _ = json.Marshal(reqBody)
 
@@ -337,10 +344,29 @@ func (g *Gateway) callUpstreamStream(
 					commit()
 				} else if hasReasoning {
 					// Thinking/reasoning models emit reasoning_content/reasoning
-					// deltas before final content. Reset the watchdog so active
-					// thinking is not killed by firstTokenTimeout, while staying
-					// uncommitted so reasoning-only failures still fail over.
-					watchdog.Reset(idleChunkTimeout)
+					// deltas before final content. Reset the idle watchdog so active
+					// thinking is not killed by firstTokenTimeout, while enforcing a
+					// hard total pre-commit thinking cap (default 90s) so runaway
+					// reasoning loops fail over cleanly to the next candidate.
+					thinkingCap := streamMaxPreCommitThinking
+					if thinkingCap <= 0 {
+						thinkingCap = 90 * time.Second
+					}
+					remaining := thinkingCap - time.Since(reqStart)
+					if remaining <= 0 {
+						cancelReq()
+						_ = resp.Body.Close()
+						res.upstreamErr = &upstream.Error{
+							Category: upstream.CategoryTimeout,
+							Message:  fmt.Sprintf("upstream exceeded pre-commit thinking cap (%v) without emitting content", thinkingCap),
+						}
+						return res
+					}
+					nextWait := idleChunkTimeout
+					if remaining < nextWait {
+						nextWait = remaining
+					}
+					watchdog.Reset(nextWait)
 				}
 			} else {
 				// Reset per-chunk idle watchdog on every received line.
