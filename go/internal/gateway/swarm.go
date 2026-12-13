@@ -246,6 +246,7 @@ func (g *Gateway) swarmCallOne(ctx context.Context, cand scheduler.Candidate, re
 		_ = json.Unmarshal(reqBodyBytes, &reqBody)
 		reqBody["model"] = cand.Route.UpstreamModel
 		delete(reqBody, "metadata")
+		delete(reqBody, "thinking_budget_tokens")
 		fwd, _ = json.Marshal(reqBody)
 		base := strings.TrimRight(cand.Route.BaseURL, "/")
 		url = base + "/chat/completions"

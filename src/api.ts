@@ -155,6 +155,7 @@ export interface GoOverviewResponse {
     aggregatorModels?: string[];
     swarmMaxProposers?: number;
     raceHedgeDelayMs?: number;
+    reasoningEffort?: string;
   }>;
   logs: Array<{
     RequestID: string;
@@ -300,6 +301,7 @@ export async function fetchSwitchyardState(): Promise<SwitchyardState> {
     aggregatorModels: a.aggregatorModels || [],
     swarmMaxProposers: a.swarmMaxProposers ?? 4,
     raceHedgeDelayMs: a.raceHedgeDelayMs ?? 0,
+    reasoningEffort: a.reasoningEffort || '',
     members: a.targetModels || [],
     adaptiveWeights: adaptiveState.pools?.[a.alias] || [],
     rules: [
@@ -543,6 +545,7 @@ export async function createGatewayAlias(payload: {
   aggregatorModels?: string[];
   swarmMaxProposers?: number;
   raceHedgeDelayMs?: number;
+  reasoningEffort?: string;
 }): Promise<void> {
   await gatewayFetch('/api/gateway/aliases', {
     method: 'POST',
@@ -560,6 +563,7 @@ export async function patchGatewayAlias(
     aggregatorModels?: string[];
     swarmMaxProposers?: number;
     raceHedgeDelayMs?: number;
+    reasoningEffort?: string;
   }
 ): Promise<void> {
   await gatewayFetch(`/api/gateway/aliases/${encodeURIComponent(id)}`, {
