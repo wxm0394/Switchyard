@@ -390,3 +390,206 @@ func summarizeStoreAuditCost(logs []store.AuditRow, rangeParam string, nowUTC ti
 	})
 	return resp
 }
+
+// mergeLiveAuditIntoCostSummary merges unarchived rows from the live Store
+// audit_logs table into a CostSummaryResponse queried from audit_history.db,
+// deduplicating by request_id so panel totals reflect newly completed requests
+// immediately without waiting for the external history archival cron.
+func mergeLiveAuditIntoCostSummary(
+	base CostSummaryResponse,
+	liveLogs []store.AuditRow,
+	archivedIDs map[string]bool,
+	rangeParam string,
+	nowUTC time.Time,
+) CostSummaryResponse {
+	_, cutoffUTC := cstCutoffUTC(nowUTC, rangeParam)
+	cutoffISO := cutoffUTC.Format(time.RFC3339)
+
+	pending := make([]store.AuditRow, 0, len(liveLogs))
+	for _, l := range liveLogs {
+		if l.RequestID != "" && archivedIDs[l.RequestID] {
+			continue
+		}
+		if l.Timestamp < cutoffISO {
+			continue
+		}
+		pending = append(pending, l)
+	}
+	if len(pending) == 0 {
+		return base
+	}
+
+	type modelAgg struct {
+		cost         float64
+		tokens       int64
+		reqs         int64
+		priced       bool
+		estimated    bool
+	}
+	byModel := make(map[string]*modelAgg, len(base.ByModel)+len(pending))
+	for _, m := range base.ByModel {
+		c := 0.0
+		priced := m.CostUSD != nil && !m.PriceUnknown
+		if m.CostUSD != nil {
+			c = *m.CostUSD
+		}
+		byModel[m.ModelID] = &modelAgg{
+			cost:      c,
+			tokens:    m.Tokens,
+			reqs:      m.Requests,
+			priced:    priced,
+			estimated: m.Estimated,
+		}
+	}
+
+	type simpleAgg struct {
+		cost   float64
+		tokens int64
+		reqs   int64
+	}
+	byDay := make(map[string]*simpleAgg, len(base.ByDay)+4)
+	for _, d := range base.ByDay {
+		byDay[d.Date] = &simpleAgg{cost: d.CostUSD, tokens: d.Tokens, reqs: d.Requests}
+	}
+	byClient := make(map[string]*simpleAgg, len(base.ByClient)+4)
+	for _, c := range base.ByClient {
+		byClient[c.ClientTokenName] = &simpleAgg{cost: c.CostUSD, tokens: c.Tokens, reqs: c.Requests}
+	}
+
+	cstZone := time.FixedZone("CST", 8*3600)
+	totalCost := base.TotalCostUSD
+	totalTokens := base.TotalTokens
+	totalReqs := base.TotalRequests
+	unknownPriceTokens := base.UnknownPriceTokens
+
+	for _, l := range pending {
+		tok := int64(l.BilledTokens)
+		totalTokens += tok
+		totalReqs++
+		var c float64
+		priced := false
+		if l.CostUSD != nil {
+			c = *l.CostUSD
+			totalCost += c
+			priced = true
+		} else {
+			unknownPriceTokens += tok
+		}
+
+		mID := l.SelectedModelID
+		if mID == "" {
+			mID = l.RequestedModel
+		}
+		if mID == "" {
+			mID = "unknown"
+		}
+		ma := byModel[mID]
+		if ma == nil {
+			pInfo, _ := LookupModelPrice(mID)
+			ma = &modelAgg{estimated: pInfo.Estimated}
+			byModel[mID] = ma
+		}
+		ma.cost += c
+		ma.tokens += tok
+		ma.reqs++
+		if priced {
+			ma.priced = true
+		}
+
+		dayStr := l.Timestamp
+		if len(dayStr) >= 10 {
+			dayStr = dayStr[:10]
+		}
+		if ts, err := time.Parse(time.RFC3339, l.Timestamp); err == nil {
+			dayStr = ts.In(cstZone).Format("2006-01-02")
+		} else if ts, err := time.Parse("2006-01-02T15:04:05.000Z07:00", l.Timestamp); err == nil {
+			dayStr = ts.In(cstZone).Format("2006-01-02")
+		}
+		da := byDay[dayStr]
+		if da == nil {
+			da = &simpleAgg{}
+			byDay[dayStr] = da
+		}
+		da.cost += c
+		da.tokens += tok
+		da.reqs++
+
+		cName := l.ClientTokenName
+		if cName == "" {
+			cName = "默认客户端令牌"
+		}
+		ca := byClient[cName]
+		if ca == nil {
+			ca = &simpleAgg{}
+			byClient[cName] = ca
+		}
+		ca.cost += c
+		ca.tokens += tok
+		ca.reqs++
+	}
+
+	out := base
+	out.TotalCostUSD = roundUSD2(totalCost)
+	out.TotalTokens = totalTokens
+	out.TotalRequests = totalReqs
+	out.UnknownPriceTokens = unknownPriceTokens
+
+	out.ByModel = make([]CostModelBreakdown, 0, len(byModel))
+	for mID, a := range byModel {
+		item := CostModelBreakdown{
+			ModelID:   mID,
+			Tokens:    a.tokens,
+			Requests:  a.reqs,
+			Estimated: a.estimated,
+		}
+		if !a.priced {
+			item.PriceUnknown = true
+		} else {
+			r := roundUSD2(a.cost)
+			item.CostUSD = &r
+		}
+		out.ByModel = append(out.ByModel, item)
+	}
+	sort.Slice(out.ByModel, func(i, j int) bool {
+		ci, cj := 0.0, 0.0
+		if out.ByModel[i].CostUSD != nil {
+			ci = *out.ByModel[i].CostUSD
+		}
+		if out.ByModel[j].CostUSD != nil {
+			cj = *out.ByModel[j].CostUSD
+		}
+		if ci != cj {
+			return ci > cj
+		}
+		return out.ByModel[i].Tokens > out.ByModel[j].Tokens
+	})
+
+	out.ByDay = make([]CostDayBreakdown, 0, len(byDay))
+	for day, a := range byDay {
+		out.ByDay = append(out.ByDay, CostDayBreakdown{
+			Date:     day,
+			CostUSD:  roundUSD2(a.cost),
+			Tokens:   a.tokens,
+			Requests: a.reqs,
+		})
+	}
+	sort.Slice(out.ByDay, func(i, j int) bool { return out.ByDay[i].Date < out.ByDay[j].Date })
+
+	out.ByClient = make([]CostClientBreakdown, 0, len(byClient))
+	for cname, a := range byClient {
+		out.ByClient = append(out.ByClient, CostClientBreakdown{
+			ClientTokenName: cname,
+			CostUSD:         roundUSD2(a.cost),
+			Tokens:          a.tokens,
+			Requests:        a.reqs,
+		})
+	}
+	sort.Slice(out.ByClient, func(i, j int) bool {
+		if out.ByClient[i].CostUSD != out.ByClient[j].CostUSD {
+			return out.ByClient[i].CostUSD > out.ByClient[j].CostUSD
+		}
+		return out.ByClient[i].Tokens > out.ByClient[j].Tokens
+	})
+
+	return out
+}

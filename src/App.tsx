@@ -179,16 +179,19 @@ export default function App() {
   const [usageTab, setUsageTab] = useState<'allowances' | 'ledger' | 'masking'>('allowances');
   const [apiError, setApiError] = useState<string | null>(null);
   const [authRequired, setAuthRequired] = useState(false);
+  const authRequiredRef = React.useRef(false);
   const [adminPwInput, setAdminPwInput] = useState(() => getStoredAdminPassword());
 
   const loadState = async () => {
     try {
       const data = await fetchSwitchyardState();
       setState(data);
+      authRequiredRef.current = false;
       setAuthRequired(false);
       setApiError(null);
     } catch (err) {
       if (err instanceof AdminAuthError) {
+        authRequiredRef.current = true;
         setAuthRequired(true);
         setApiError(err.message);
       } else {
@@ -200,9 +203,8 @@ export default function App() {
   // Self-scheduling usage poll (restored 2026-12-08; the PR #33-#36 rewrite
   // dropped the old poll and the panel froze after first load): reload
   // every 1000 ms, scheduling the next tick only after the previous
-  // request settles. Pauses while the tab is hidden or while the user is
-  // typing in an input/textarea, and only runs once an admin password is
-  // stored.
+  // request settles. Pauses while the tab is hidden, while the user is
+  // typing in an input/textarea, or while awaiting admin login.
   useEffect(() => {
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -210,7 +212,7 @@ export default function App() {
       if (cancelled) return;
       const active = document.activeElement;
       const typing = !!active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA');
-      if (!document.hidden && !typing && getStoredAdminPassword()) {
+      if (!document.hidden && !typing && !authRequiredRef.current) {
         await loadState();
       }
       if (cancelled) return;
