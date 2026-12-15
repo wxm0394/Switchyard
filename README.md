@@ -1,48 +1,86 @@
 # Switchyard
 
-Switchyard is a lightweight model relay for coding agents.
+Switchyard is a lightweight, self-hosted LLM gateway for coding agents,
+written in Go. It gives tools such as Roo Code, pi, and Claude Code one
+stable endpoint while routing each request across many model providers,
+with failover, cost tracking, and an admin panel.
 
-It is the Go rewrite of Railways, hosted on RackNerd as a dedicated relay
-(no ladder on that host; the AWS ladder is untouched). The frontend in this
-repo is adapted from Magpie UI, which the user liked for its layout and
-interaction. The original project is
+It runs in production as the routing layer for its maintainer's
+multi-project workflow.
+
+## What it does
+
+- **OpenAI-compatible API** — `POST /v1/chat/completions`, `GET /v1/models`,
+  streaming (SSE) with two-phase commit: failover to the next candidate is
+  still possible until the first real content chunk is emitted.
+- **Anthropic-compatible API** — `POST /v1/messages`, including streaming
+  translation, thinking blocks, and `cache_control` passthrough, so
+  Anthropic-format clients can use any configured upstream.
+- **Native Gemini provider adapter** — opt-in per route, with request and
+  streaming-response translation.
+- **Model aliases (pools)** — a client asks for an alias such as `high` or
+  `race`; the gateway picks a healthy member. Alias modes include
+  single-route, **race** (hedged parallel requests, first valid answer
+  wins), and **swarm** (parallel proposers plus an aggregator model).
+- **Resilience** — circuit breakers, cooldowns, per-key pacing (rate-limit
+  spacing with adaptive backoff after 429s), session stickiness, and
+  hard filters for context length, vision, tools, and privacy tier.
+- **Adaptive routing** — a multi-armed-bandit scheduler that learns from
+  observed latency and success, with real streaming time-to-first-token
+  measurement.
+- **Reasoning controls** — per-alias default `reasoning_effort`, Anthropic
+  `thinking` budget mapping, Gemini `thinkingBudget` mapping, and a cap on
+  pre-commit thinking time so runaway reasoning fails over cleanly.
+- **MCP gateway** — a Streamable HTTP MCP endpoint (`/mcp`) that proxies
+  upstream MCP servers behind client-token auth.
+- **Admin panel** — React + Vite UI for routes, keys, aliases, tokens,
+  live request audit, and cost summaries. Provider keys are stored
+  AES-256-GCM encrypted; client tokens are shown once at creation.
+
+## Architecture
+
+```
+coding agents ──► Switchyard gateway (Go, :3001) ──► model providers
+                       │  aliases / bandit / pacing / failover
+                       ├── SQLite (routes, keys, aliases, audit)
+                       └── admin panel (React, /api/gateway/*)
+```
+
+- `go/` — the gateway (`go/cmd/switchyard`, `go/internal/...`).
+- `src/` — the admin panel frontend (React 19 + Vite + Tailwind),
+  adapted from the Magpie UI (see Attribution).
+
+## Build and run
+
+```sh
+cd go
+go build -tags nogui -trimpath -o switchyard ./cmd/switchyard
+./switchyard
+```
+
+```sh
+npm install
+npm run build  # static panel build
+```
+
+Tests:
+
+```sh
+cd go && go vet ./... && go test ./...
+```
+
+## Status
+
+Actively developed since October 2026 and deployed in production.
+Early-stage and single-maintainer: expect rough edges, and read the code
+before exposing it to untrusted traffic.
+
+## License
+
+MIT. See `LICENSE`.
+
+## Attribution
+
+The admin panel UI is adapted from
 [wxm0394/magpie](https://github.com/wxm0394/magpie) (a fork of
-yetone/magpie, MIT).
-
-## Current status: frontend preview only, not yet a working gateway
-
-- Frontend: React 19 + Vite + Tailwind, `src/App.tsx`, `src/types.ts`.
-  Run it with `npm install`, then `npm run dev` (preview server on port
-  3000, `npm run build` for a static build, `npm run lint` for `tsc`).
-- Preview backend: `server.ts` is an Express + Vite preview server serving
-  in-memory seed data adapted from the Magpie UI preview. It is NOT the
-  Railways gateway: no Go code, no aliases, no rotation, no circuit
-  breaker, no Kaggle timer, no real upstream routing, no encrypted keys.
-- Go backend: in progress by the user, per the Railways API contract
-  (`POST /v1/chat/completions` + `GET /v1/models` for clients, and
-  `/api/gateway/*` for admin). See `RAILWAYS_ADAPTATION.md` for the
-  view-by-view mapping from Magpie UI to Railways.
-- Branding: `package.json`, `index.html`, `metadata.json`, and the
-  visible UI strings now say Switchyard. The remaining "Magpie" mentions
-  in code are attribution ("adapted from Magpie UI") and seed data
-  (for example `@magpie-community/*` plugin package names), pending the
-  data-model adaptation in `RAILWAYS_ADAPTATION.md`.
-
-## Files still from Magpie, pending replacement
-
-- `docs/` — Magpie subsystem docs, kept as reference only. They do not
-  describe Switchyard yet.
-- `Dockerfile` — Magpie Go Dockerfile. It does NOT build Switchyard
-  (there is no `go.mod` / `main.go` yet) and must be replaced when the
-  Go backend lands.
-- `AGENTS.md`, `CLAUDE.md`, `LICENSE`, `THIRD_PARTY_NOTICES` — Magpie
-  originals, kept for reference / licence. The Magpie code in this repo
-  remains under its MIT licence.
-
-## Roadmap
-
-1. Rename clean (this PR): Switchyard branding in user-facing files.
-2. Adapt the UI data model to Railways (see `RAILWAYS_ADAPTATION.md`).
-3. Go backend per the Railways API contract, replacing the preview
-   in-memory server.
-4. Move to RackNerd as a dedicated relay; AWS ladder untouched.
+yetone/magpie, MIT), whose layout and interaction the maintainer liked.
