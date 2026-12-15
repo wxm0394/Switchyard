@@ -319,3 +319,41 @@ func TestLookupModelPriceOpenRouterGLM53Flash(t *testing.T) {
 		t.Fatalf("expected cost ~0.40, got %.6f", cost)
 	}
 }
+
+func TestLookupModelPriceVaayaFree(t *testing.T) {
+	// Vaaya free-tier routes (race/lowend fallback, added 2026-12-15)
+	// price at the base model's market rate with FreeRoute=true, per
+	// the panel rule that no token counts as $0. vaaya/free is an
+	// auto-router whose upstream can change, so it stays unknown
+	// like kilo-auto/free.
+	cases := []struct {
+		modelID   string
+		wantIn    float64
+		wantOut   float64
+		estimated bool
+	}{
+		{"deepseek/deepseek-v4-flash:free", 0.0000003, 0.0000012, false},
+		{"openai/gpt-oss-120b:free", 0.00000015, 0.0000006, false},
+		{"openai/gpt-oss-20b:free", 0.0000002, 0.0000003, false},
+		{"google/gemma-4-26b-a4b-it:free", 0.0000001, 0.0000003, true},
+	}
+	for _, tc := range cases {
+		p, ok := LookupModelPrice(tc.modelID)
+		if !ok {
+			t.Fatalf("expected ok=true for %s", tc.modelID)
+		}
+		if p.InputCostPerToken != tc.wantIn || p.OutputCostPerToken != tc.wantOut {
+			t.Fatalf("%s: expected %v/%v, got %v/%v",
+				tc.modelID, tc.wantIn, tc.wantOut, p.InputCostPerToken, p.OutputCostPerToken)
+		}
+		if p.Estimated != tc.estimated {
+			t.Fatalf("%s: expected Estimated=%v, got %v", tc.modelID, tc.estimated, p.Estimated)
+		}
+		if !p.FreeRoute {
+			t.Fatalf("%s: expected FreeRoute=true for the Vaaya free tier", tc.modelID)
+		}
+	}
+	if _, ok := LookupModelPrice("vaaya/free"); ok {
+		t.Fatalf("expected ok=false for vaaya/free auto-router")
+	}
+}

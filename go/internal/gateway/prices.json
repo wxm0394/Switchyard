@@ -246,5 +246,37 @@
     "output_cost_per_token": 0.0000045,
     "estimated": true,
     "free_route": false
+  },
+  "deepseek/deepseek-v4-flash:free": {
+    "litellm_key": "deepseek/deepseek-v4-flash",
+    "litellm_provider": "deepseek",
+    "input_cost_per_token": 0.0000003,
+    "output_cost_per_token": 0.0000012,
+    "estimated": false,
+    "free_route": true
+  },
+  "openai/gpt-oss-120b:free": {
+    "litellm_key": "azure_ai/gpt-oss-120b",
+    "litellm_provider": "azure_ai",
+    "input_cost_per_token": 0.00000015,
+    "output_cost_per_token": 0.0000006,
+    "estimated": false,
+    "free_route": true
+  },
+  "openai/gpt-oss-20b:free": {
+    "litellm_key": "cloudflare/@cf/openai/gpt-oss-20b",
+    "litellm_provider": "cloudflare",
+    "input_cost_per_token": 0.0000002,
+    "output_cost_per_token": 0.0000003,
+    "estimated": false,
+    "free_route": true
+  },
+  "google/gemma-4-26b-a4b-it:free": {
+    "litellm_key": "cloudflare/@cf/google/gemma-4-26b-a4b-it",
+    "litellm_provider": "cloudflare",
+    "input_cost_per_token": 0.0000001,
+    "output_cost_per_token": 0.0000003,
+    "estimated": true,
+    "free_route": true
   }
 }
