@@ -357,3 +357,20 @@ func TestLookupModelPriceVaayaFree(t *testing.T) {
 		t.Fatalf("expected ok=false for vaaya/free auto-router")
 	}
 }
+
+func TestLookupModelPriceQwen435B(t *testing.T) {
+	// ModelScope free route (kundoku, added 2026-12-16 after GLM-5.2
+	// lost its ModelScope provider) prices at Alibaba's list rate
+	// $0.06/$0.36 per 1M tokens with FreeRoute=true, per the panel
+	// rule that no token counts as $0.
+	p, ok := LookupModelPrice("Qwen/Qwen4-35B-A3B")
+	if !ok {
+		t.Fatalf("expected ok=true for Qwen/Qwen4-35B-A3B")
+	}
+	if p.InputCostPerToken != 0.00000006 || p.OutputCostPerToken != 0.00000036 {
+		t.Fatalf("expected 6e-8/3.6e-7, got %v/%v", p.InputCostPerToken, p.OutputCostPerToken)
+	}
+	if !p.FreeRoute {
+		t.Fatalf("expected FreeRoute=true")
+	}
+}
