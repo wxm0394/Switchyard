@@ -278,5 +278,13 @@
     "output_cost_per_token": 0.0000003,
     "estimated": true,
     "free_route": true
+  },
+  "Qwen/Qwen4-35B-A3B": {
+    "litellm_key": "qwen/qwen4-35b-a3b",
+    "litellm_provider": "qwen",
+    "input_cost_per_token": 0.00000006,
+    "output_cost_per_token": 0.00000036,
+    "estimated": true,
+    "free_route": true
   }
 }
