@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/wxm0394/Switchyard/internal/store"
 	_ "modernc.org/sqlite"
 )
 
@@ -25,18 +26,64 @@ func (g *Gateway) handleCostSummary(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 405, map[string]interface{}{"error": "method not allowed"})
 		return
 	}
+	rangeParam := r.URL.Query().Get("range")
+	nowUTC := time.Now().UTC()
+
 	db, err := sql.Open("sqlite", "file:"+costHistoryDBPath+"?mode=ro")
-	if err != nil {
-		writeJSON(w, 503, map[string]interface{}{"error": "cost summary unavailable: cannot open history DB: " + err.Error()})
-		return
+	if err == nil {
+		defer db.Close()
+		resp, qerr := QueryCostSummary(db, "audit_history", rangeParam, nowUTC)
+		if qerr == nil {
+			if g.Store != nil {
+				if liveLogs, lerr := g.Store.ListAudit(500, 0); lerr == nil && len(liveLogs) > 0 {
+					archived := existingHistoryRequestIDs(db, liveLogs)
+					resp = mergeLiveAuditIntoCostSummary(resp, liveLogs, archived, rangeParam, nowUTC)
+				}
+			}
+			writeJSON(w, 200, resp)
+			return
+		}
+		err = qerr
 	}
-	defer db.Close()
-	resp, err := QueryCostSummary(db, "audit_history", r.URL.Query().Get("range"), time.Now().UTC())
-	if err != nil {
-		writeJSON(w, 503, map[string]interface{}{"error": "cost summary unavailable: " + err.Error()})
-		return
+	// If the external archive DB is missing or unreadable but the live Store
+	// is available, serve real-time totals from live audit_logs instead of 503.
+	if g.Store != nil {
+		if liveLogs, lerr := g.Store.ListAudit(500, 0); lerr == nil {
+			writeJSON(w, 200, summarizeStoreAuditCost(liveLogs, rangeParam, nowUTC))
+			return
+		}
 	}
-	writeJSON(w, 200, resp)
+	writeJSON(w, 503, map[string]interface{}{"error": "cost summary unavailable: " + err.Error()})
+}
+
+func existingHistoryRequestIDs(db *sql.DB, liveLogs []store.AuditRow) map[string]bool {
+	ids := make([]interface{}, 0, len(liveLogs))
+	placeholders := make([]string, 0, len(liveLogs))
+	seen := make(map[string]bool, len(liveLogs))
+	for _, l := range liveLogs {
+		if l.RequestID == "" || seen[l.RequestID] {
+			continue
+		}
+		seen[l.RequestID] = true
+		ids = append(ids, l.RequestID)
+		placeholders = append(placeholders, "?")
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	rows, err := db.Query("SELECT request_id FROM audit_history WHERE request_id IN ("+strings.Join(placeholders, ",")+")", ids...)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	archived := make(map[string]bool, len(ids))
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil && id != "" {
+			archived[id] = true
+		}
+	}
+	return archived
 }
 
 // parseUsageSplit extracts prompt/completion token counts from an upstream

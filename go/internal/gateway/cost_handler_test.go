@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/wxm0394/Switchyard/internal/store"
 	_ "modernc.org/sqlite"
 )
 
@@ -189,5 +190,85 @@ func TestParseUsageSplit(t *testing.T) {
 	}
 	if _, _, ok := parseUsageSplit([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: [DONE]\n"), true); ok {
 		t.Fatalf("SSE without usage must be ok=false")
+	}
+}
+
+func TestHandleCostSummaryMergesLiveAuditWithoutDuplicates(t *testing.T) {
+	path := makeCostTestDB(t, true)
+	old := costHistoryDBPath
+	costHistoryDBPath = path
+	defer func() { costHistoryDBPath = old }()
+
+	st := store.NewMemStore()
+	now := time.Now().UTC().Format(time.RFC3339)
+	cDup := 0.10
+	cNew := 0.25
+	// r2 already exists in audit_history.db -> must be deduplicated.
+	_ = st.AddAudit(store.AuditRow{
+		RequestID: "r2", Timestamp: now, ClientTokenName: "test-client",
+		SelectedModelID: "z-ai/glm-5.3-flash-free", BilledTokens: 500000, CostUSD: &cDup,
+	})
+	// r4 is a brand-new live priced request not yet synced to audit_history.db.
+	_ = st.AddAudit(store.AuditRow{
+		RequestID: "r4", Timestamp: now, ClientTokenName: "test-client",
+		SelectedModelID: "z-ai/glm-5.3-flash-free", BilledTokens: 250000, CostUSD: &cNew,
+	})
+	// r5 is a brand-new live unpriced request not yet synced to audit_history.db.
+	_ = st.AddAudit(store.AuditRow{
+		RequestID: "r5", Timestamp: now, ClientTokenName: "test-client",
+		SelectedModelID: "unknown-model-xyz", BilledTokens: 50000, CostUSD: nil,
+	})
+
+	gw := New(st, Config{})
+	req := httptest.NewRequest(http.MethodGet, "/api/gateway/cost/summary?range=all", nil)
+	w := httptest.NewRecorder()
+	gw.handleCostSummary(w, req)
+	if w.Code != 200 {
+		t.Fatalf("expected 200, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp CostSummaryResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp.TotalCostUSD != 0.75 {
+		t.Fatalf("total cost: got %v, want 0.75 (0.50 history + 0.25 live, r2 deduped)", resp.TotalCostUSD)
+	}
+	if resp.TotalTokens != 2400000 {
+		t.Fatalf("total tokens: got %d, want 2400000", resp.TotalTokens)
+	}
+	if resp.TotalRequests != 5 {
+		t.Fatalf("total requests: got %d, want 5", resp.TotalRequests)
+	}
+	if resp.UnknownPriceTokens != 150000 {
+		t.Fatalf("unknown price tokens: got %d, want 150000", resp.UnknownPriceTokens)
+	}
+}
+
+func TestHandleCostSummaryFallbackToLiveStoreWhenHistoryMissing(t *testing.T) {
+	old := costHistoryDBPath
+	costHistoryDBPath = filepath.Join(t.TempDir(), "does-not-exist.db")
+	defer func() { costHistoryDBPath = old }()
+
+	st := store.NewMemStore()
+	c := 0.15
+	_ = st.AddAudit(store.AuditRow{
+		RequestID: "live-1", Timestamp: time.Now().UTC().Format(time.RFC3339),
+		ClientTokenName: "live-client", SelectedModelID: "gemini-2.5-pro",
+		BilledTokens: 100000, CostUSD: &c,
+	})
+
+	gw := New(st, Config{})
+	req := httptest.NewRequest(http.MethodGet, "/api/gateway/cost/summary?range=all", nil)
+	w := httptest.NewRecorder()
+	gw.handleCostSummary(w, req)
+	if w.Code != 200 {
+		t.Fatalf("expected 200 fallback to live store, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp CostSummaryResponse
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if resp.TotalCostUSD != 0.15 || resp.TotalTokens != 100000 || resp.TotalRequests != 1 {
+		t.Fatalf("unexpected fallback totals: %+v", resp)
 	}
 }
