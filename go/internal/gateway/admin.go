@@ -73,6 +73,7 @@ func (g *Gateway) RegisterAdmin(mux *http.ServeMux, guard AdminGuardConfig) {
 	mux.HandleFunc("/api/gateway/catalog-watch", admin(g.handleCatalogWatch))
 	mux.HandleFunc("/api/gateway/catalog-watch/run", admin(g.handleCatalogWatchRun))
 	mux.HandleFunc("/api/gateway/offers/plan", admin(g.handleOffersPlan))
+	mux.HandleFunc("/api/gateway/offers/lifecycle-events", admin(g.handleLifecycleEvents))
 	mux.HandleFunc("/api/gateway/import-probed", admin(g.handleOnboard))
 	mux.HandleFunc("/api/gateway/onboard", admin(g.handleOnboard))
 	mux.HandleFunc("/api/gateway/cooldown-probe/run", admin(g.handleCooldownProbeRun))
