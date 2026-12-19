@@ -56,6 +56,9 @@ type Gateway struct {
 	headerQuotas       map[string]HeaderRateLimitObservation
 	probeBackoffs      map[string]cooldownProbeBackoff
 	lastCooldownProbes []CooldownProbeResult
+	batchReportsMu sync.RWMutex
+	batchReports   map[string]ingestedBatchReport
+
 	mcpMu              sync.Mutex
 	mcpState           *mcpRuntime
 }
@@ -997,6 +1000,8 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 				FailoverChainJSON: string(chainJSON), EstimatedTokens: cls.EstimatedTokens, BilledTokens: billed, CostUSD: costUSD,
 				UsageSource: usageSource, LatencyMs: latency, TTFTMs: &ttftVal, StatusCode: 200, ValidatorResult: "unverified",
 				PreviewPrompt: previewPrompt(msgs), RequestedModel: rawModel,
+				BatchID: strings.TrimSpace(r.Header.Get("X-Batch-Id")),
+				TaskID:  strings.TrimSpace(r.Header.Get("X-Task-Id")),
 			})
 			_ = g.AutoEnrollRoute(cand.Route)
 			return
@@ -1129,6 +1134,8 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 			FailoverChainJSON: string(chainJSON), EstimatedTokens: cls.EstimatedTokens, BilledTokens: billed, CostUSD: costUSD,
 			UsageSource: usageSource, LatencyMs: latency, StatusCode: 200, ValidatorResult: validatorResult,
 			PreviewPrompt: previewPrompt(msgs), RequestedModel: rawModel,
+			BatchID: strings.TrimSpace(r.Header.Get("X-Batch-Id")),
+			TaskID:  strings.TrimSpace(r.Header.Get("X-Task-Id")),
 		})
 		// Auto-enroll (Phase 5): a route that just succeeded is proven
 		// working, so it appends at the last position of every alias

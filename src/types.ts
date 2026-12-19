@@ -6,6 +6,7 @@ export type ViewId =
   | 'gateway'
   | 'usage'
   | 'mcp'
+  | 'batches'
   | 'library'
   | 'settings';
 
@@ -357,4 +358,49 @@ export interface SwitchyardState {
     records: MaskingRecord[];
   };
   settings: SwitchyardSettings;
+}
+
+export interface BatchJobTask {
+  task_id: string;
+  item_id?: string;
+  status: string;
+  exit_code?: number;
+  backend?: string;
+  models_used: string[];
+  escalated_from?: string;
+  isolation_branch?: string;
+  acceptance_passed?: boolean;
+  git_diff_stat?: string;
+  summary?: string;
+  requests: number;
+  tokens: number;
+  cost_usd: number;
+  latency_ms: number;
+  errors: number;
+  last_seen?: string;
+}
+
+export interface BatchJobSummary {
+  batch_id: string;
+  status: string;
+  source: string;
+  updated_at?: string;
+  total_tasks: number;
+  completed_tasks: number;
+  failed_tasks: number;
+  escalated_tasks: number;
+  total_requests: number;
+  total_tokens: number;
+  total_cost_usd: number;
+  total_latency_ms: number;
+  tasks: BatchJobTask[];
+}
+
+export interface BatchJobsResponse {
+  batches: BatchJobSummary[];
+  total_batches: number;
+  total_tasks: number;
+  total_cost_usd: number;
+  total_tokens: number;
+  reports_dir?: string;
 }

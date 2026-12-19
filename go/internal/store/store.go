@@ -102,6 +102,8 @@ ALTER TABLE scheduler_config ADD COLUMN privacy_mode TEXT NOT NULL DEFAULT 'high
 ALTER TABLE audit_logs ADD COLUMN requested_model TEXT;
 ALTER TABLE audit_logs ADD COLUMN cost_usd REAL;
 ALTER TABLE audit_logs ADD COLUMN swarm_group_id TEXT;
+ALTER TABLE audit_logs ADD COLUMN batch_id TEXT;
+ALTER TABLE audit_logs ADD COLUMN task_id TEXT;
 ALTER TABLE model_aliases ADD COLUMN mode TEXT NOT NULL DEFAULT 'single';
 ALTER TABLE model_aliases ADD COLUMN aggregator_models_json TEXT;
 ALTER TABLE model_aliases ADD COLUMN swarm_max_proposers INTEGER NOT NULL DEFAULT 5;
@@ -187,6 +189,10 @@ type AuditRow struct {
 	// SwarmGroupID links audit rows that belong to one swarm request
 	// (proposers + aggregator). Empty string is stored as NULL.
 	SwarmGroupID string
+	// BatchID and TaskID link audit rows from GemLatch / Night Factory
+	// batch workers (populated from X-Batch-Id and X-Task-Id headers).
+	BatchID string
+	TaskID  string
 }
 
 // Store is the gateway's data access interface. MemStore implements
