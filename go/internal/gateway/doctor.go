@@ -328,11 +328,14 @@ func (g *Gateway) runDoctor(ctx context.Context, liveProbe bool) doctorReport {
 	egressRedact := egressRedactPolicyFromRequest(nil)
 	mcpCompact := mcpCompactOptionsFromRequest(nil)
 	wdCfg := effectiveStreamWatchdogConfig(30000, 0)
+	cStats := g.respCache().Stats()
 	shieldDetail := fmt.Sprintf(
-		"MCP redact=%v, MCP compact=%v (%dB), LLM egress redact=%v, stream watchdog connect=%v / thinking_cap=%v / idle=%v / max_total=%v",
+		"MCP redact=%v, MCP compact=%v (%dB), LLM egress redact=%v, cache=%d entries (%dB, default_ttl=%ds), byte_caps chat=%dB/upstream=%dB, stream watchdog connect=%v / thinking_cap=%v / idle=%v / max_total=%v",
 		mcpRedact.Enabled(),
 		mcpCompact.Enabled, mcpCompact.MaxBytes,
 		egressRedact.Enabled(),
+		cStats.Entries, cStats.TotalBytes, cStats.DefaultTTLSec,
+		maxChatBodyBytes(), maxUpstreamBodyBytes(),
 		wdCfg.ConnectTimeout, wdCfg.MaxThinkingDuration, wdCfg.IdleTimeout, wdCfg.MaxTotalDuration,
 	)
 	shieldStatus := doctorPass

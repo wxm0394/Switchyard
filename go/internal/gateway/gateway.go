@@ -11,7 +11,6 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"strconv"
@@ -579,8 +578,12 @@ type chatRequest struct {
 }
 
 func (g *Gateway) HandleChat(w http.ResponseWriter, r *http.Request) {
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 10*1024*1024))
+	bodyBytes, err := readBounded(r.Body, maxChatBodyBytes(), "chat request body")
 	if err != nil {
+		if isByteBudgetError(err) {
+			openAIError(w, http.StatusRequestEntityTooLarge, err.Error(), "invalid_request_error", "payload_too_large")
+			return
+		}
 		openAIError(w, 400, "failed to read body", "invalid_request_error", "bad_request")
 		return
 	}
@@ -686,6 +689,26 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 	isImplicit := rawModel == "" || rawModel == "default" || rawModel == "auto"
 	if isImplicit {
 		requestedModel = "coder"
+	}
+	// Deterministic request cache (opt-in via X-Switchyard-Cache / X-Switchyard-Cache-TTL,
+	// or automatic for temperature=0 non-streaming when SWITCHYARD_CACHE_TTL_SEC > 0).
+	isStreamReq, _ := raw["stream"].(bool)
+	cachePol := resolveChatCachePolicy(r, raw, isStreamReq)
+	chatCacheKey := ""
+	if cachePol.Enabled {
+		chatCacheKey = computeChatCacheKey(format, requestedModel, raw)
+		if chatCacheKey != "" {
+			if ent, hit := g.respCache().Get(chatCacheKey); hit {
+				ageSec := int(time.Since(ent.createdAt).Seconds())
+				w.Header().Set("X-Switchyard-Cache", "HIT")
+				w.Header().Set("X-Switchyard-Cache-Key", chatCacheKey[:12])
+				w.Header().Set("X-Switchyard-Cache-Age", strconv.Itoa(ageSec))
+				g.chatSuccess(w, format, ent.body, false, displayModel, cls.EstimatedTokens)
+				return
+			}
+			w.Header().Set("X-Switchyard-Cache", "MISS")
+			w.Header().Set("X-Switchyard-Cache-Key", chatCacheKey[:12])
+		}
 	}
 	explicitPin := strings.TrimSpace(r.Header.Get("X-Portal-Target-Model"))
 	if explicitPin == "" && cfg.DispatchMode == "pinned" {
@@ -1160,6 +1183,9 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 		// only on confirmed success, never on failure or validator
 		// failure, and a failed enrolment never breaks the response.
 		_ = g.AutoEnrollRoute(cand.Route)
+		if cachePol.Enabled && chatCacheKey != "" && !stream {
+			g.respCache().Set(chatCacheKey, 200, cand.Route.ModelID, respBody, cachePol.TTL)
+		}
 		g.chatSuccess(w, format, respBody, stream, displayModel, cls.EstimatedTokens)
 		return
 	}
@@ -1535,7 +1561,10 @@ func (g *Gateway) callUpstream(cand scheduler.Candidate, origBody []byte, raw ma
 		return 0, nil, 0, &upstream.Error{Category: upstream.CategoryServerError, Message: err.Error()}
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, readErr := readBounded(resp.Body, maxUpstreamBodyBytes(), "upstream response body")
+	if readErr != nil {
+		return resp.StatusCode, nil, 0, &upstream.Error{Category: upstream.CategoryServerError, Message: readErr.Error()}
+	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Parse error param/code for normalisation.
 		var parsed struct {

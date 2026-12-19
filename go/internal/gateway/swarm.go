@@ -291,7 +291,7 @@ func (g *Gateway) swarmCallOne(ctx context.Context, cand scheduler.Candidate, re
 		return 0, nil, 0, &upstream.Error{Category: upstream.CategoryServerError, Message: err.Error()}
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxUpstreamBodyBytes()))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		var parsed struct {
 			Error struct {

@@ -148,8 +148,8 @@ func writeMCPRPC(w http.ResponseWriter, status int, resp mcpRPCResponse) {
 func setMCPCORSHeaders(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Mcp-Session-Id, X-Switchyard-Redact, X-Switchyard-Compact, X-Switchyard-Compact-Max-Bytes")
-	w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, X-Switchyard-Redacted-Count, X-Switchyard-Redact-Kind, X-Switchyard-Compacted, X-Switchyard-Compact-Saved-Bytes, X-Switchyard-Compact-Framework")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Mcp-Session-Id, X-Switchyard-Redact, X-Switchyard-Compact, X-Switchyard-Compact-Max-Bytes, X-Switchyard-Cache, X-Switchyard-Cache-TTL")
+	w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, X-Switchyard-Redacted-Count, X-Switchyard-Redact-Kind, X-Switchyard-Compacted, X-Switchyard-Compact-Saved-Bytes, X-Switchyard-Compact-Framework, X-Switchyard-Cache, X-Switchyard-Cache-Key, X-Switchyard-Cache-Age")
 }
 
 // authenticateMCPClient validates a Switchyard client token from either
@@ -197,10 +197,14 @@ func (g *Gateway) HandleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, mcpMaxBodyBytes))
+	body, err := readBounded(r.Body, maxMCPBodyBytes(), "mcp request body")
 	if err != nil {
-		writeMCPRPC(w, http.StatusBadRequest, mcpRPCResponse{
-			Error: &mcpRPCError{Code: -32700, Message: "Failed to read request body"},
+		status := http.StatusBadRequest
+		if isByteBudgetError(err) {
+			status = http.StatusRequestEntityTooLarge
+		}
+		writeMCPRPC(w, status, mcpRPCResponse{
+			Error: &mcpRPCError{Code: -32700, Message: err.Error()},
 		})
 		return
 	}
@@ -267,7 +271,27 @@ func (g *Gateway) HandleMCP(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		res, rpcErr := g.callUpstreamMCPTool(r.Context(), strings.TrimSpace(params.Name), params.Arguments)
+		toolName := strings.TrimSpace(params.Name)
+		mcpCachePol := resolveMCPCachePolicy(r)
+		mcpCacheKey := ""
+		if mcpCachePol.Enabled {
+			mcpCacheKey = computeMCPCacheKey(toolName, params.Arguments)
+			if mcpCacheKey != "" {
+				if ent, hit := g.respCache().Get(mcpCacheKey); hit {
+					var cachedRes interface{}
+					if json.Unmarshal(ent.body, &cachedRes) == nil {
+						w.Header().Set("X-Switchyard-Cache", "HIT")
+						w.Header().Set("X-Switchyard-Cache-Key", mcpCacheKey[:12])
+						w.Header().Set("X-Switchyard-Cache-Age", strconv.Itoa(int(time.Since(ent.createdAt).Seconds())))
+						writeMCPRPC(w, http.StatusOK, mcpRPCResponse{ID: req.ID, Result: cachedRes})
+						return
+					}
+				}
+				w.Header().Set("X-Switchyard-Cache", "MISS")
+				w.Header().Set("X-Switchyard-Cache-Key", mcpCacheKey[:12])
+			}
+		}
+		res, rpcErr := g.callUpstreamMCPTool(r.Context(), toolName, params.Arguments)
 		if rpcErr != nil {
 			writeMCPRPC(w, http.StatusOK, mcpRPCResponse{ID: req.ID, Error: rpcErr})
 			return
@@ -278,7 +302,7 @@ func (g *Gateway) HandleMCP(w http.ResponseWriter, r *http.Request) {
 		if mcpClientToken != nil {
 			clientSecret = mcpClientToken.Token
 		}
-		if rsum := redactMCPToolResult(res, strings.TrimSpace(params.Name), params.Arguments, mcpRedactPolicyFromRequest(r), clientSecret); rsum.Hits > 0 {
+		if rsum := redactMCPToolResult(res, toolName, params.Arguments, mcpRedactPolicyFromRequest(r), clientSecret); rsum.Hits > 0 {
 			setRedactionHeaders(w, rsum.Hits, rsum.Kind)
 		}
 		compactOpts := mcpCompactOptionsFromRequest(r)
@@ -289,6 +313,11 @@ func (g *Gateway) HandleMCP(w http.ResponseWriter, r *http.Request) {
 				if stats.Framework != "" {
 					w.Header().Set("X-Switchyard-Compact-Framework", stats.Framework)
 				}
+			}
+		}
+		if mcpCachePol.Enabled && mcpCacheKey != "" {
+			if encoded, encErr := encodeJSONBounded(res, defaultMaxCacheEntryBytes, "mcp cache entry"); encErr == nil {
+				g.respCache().Set(mcpCacheKey, http.StatusOK, toolName, encoded, mcpCachePol.TTL)
 			}
 		}
 		writeMCPRPC(w, http.StatusOK, mcpRPCResponse{ID: req.ID, Result: res})
@@ -615,7 +644,7 @@ func (g *Gateway) doUpstreamMCPRPC(
 	defer resp.Body.Close()
 
 	newSID := strings.TrimSpace(resp.Header.Get("Mcp-Session-Id"))
-	body, err := io.ReadAll(io.LimitReader(resp.Body, mcpMaxBodyBytes))
+	body, err := readBounded(resp.Body, maxMCPBodyBytes(), "upstream mcp response")
 	if err != nil {
 		return nil, newSID, nil, resp.StatusCode, err
 	}
