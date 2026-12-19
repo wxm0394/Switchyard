@@ -148,8 +148,8 @@ func writeMCPRPC(w http.ResponseWriter, status int, resp mcpRPCResponse) {
 func setMCPCORSHeaders(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Mcp-Session-Id, X-Switchyard-Compact, X-Switchyard-Compact-Max-Bytes")
-	w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, X-Switchyard-Compacted, X-Switchyard-Compact-Saved-Bytes, X-Switchyard-Compact-Framework")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Mcp-Session-Id, X-Switchyard-Redact, X-Switchyard-Compact, X-Switchyard-Compact-Max-Bytes")
+	w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, X-Switchyard-Redacted-Count, X-Switchyard-Redact-Kind, X-Switchyard-Compacted, X-Switchyard-Compact-Saved-Bytes, X-Switchyard-Compact-Framework")
 }
 
 // authenticateMCPClient validates a Switchyard client token from either
@@ -191,7 +191,8 @@ func (g *Gateway) HandleMCP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if _, status, msg := g.authenticateMCPClient(r); status != http.StatusOK {
+	mcpClientToken, status, msg := g.authenticateMCPClient(r)
+	if status != http.StatusOK {
 		writeJSON(w, status, map[string]interface{}{"error": msg})
 		return
 	}
@@ -270,6 +271,15 @@ func (g *Gateway) HandleMCP(w http.ResponseWriter, r *http.Request) {
 		if rpcErr != nil {
 			writeMCPRPC(w, http.StatusOK, mcpRPCResponse{ID: req.ID, Error: rpcErr})
 			return
+		}
+		// Pipeline order: redact FIRST (before any line folding or head/tail
+		// truncation can split a PEM block or secret), then compact.
+		clientSecret := ""
+		if mcpClientToken != nil {
+			clientSecret = mcpClientToken.Token
+		}
+		if rsum := redactMCPToolResult(res, strings.TrimSpace(params.Name), params.Arguments, mcpRedactPolicyFromRequest(r), clientSecret); rsum.Hits > 0 {
+			setRedactionHeaders(w, rsum.Hits, rsum.Kind)
 		}
 		compactOpts := mcpCompactOptionsFromRequest(r)
 		if compactOpts.Enabled {
