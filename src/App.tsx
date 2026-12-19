@@ -27,13 +27,15 @@ import {
   Trash2,
   Zap,
 } from 'lucide-react';
-import type { AliasMode, MCPServerItem, MCPToolSummary, RoutingGroup, SwitchyardState, ViewId } from './types';
+import type { AliasMode, BatchJobsResponse, MCPServerItem, MCPToolSummary, RoutingGroup, SwitchyardState, ViewId } from './types';
 import {
   AdminAuthError,
   cleanupOrphanedResources,
   clearAuditLogs,
   createMCPServer,
   deleteMCPServer,
+  fetchBatchJobs,
+  ingestBatchReport,
   onboardBatchModels,
   patchMCPServer,
   refreshMCPServer,
@@ -82,6 +84,7 @@ const NAV_SECTIONS: { group: string; items: { id: ViewId; label: string; icon: R
     group: 'Extend',
     items: [
       { id: 'mcp', label: 'MCP Gateway', icon: Plug },
+      { id: 'batches', label: 'Batch Jobs', icon: Layers },
       { id: 'library', label: 'Presets', icon: BookOpen },
     ],
   },
@@ -105,6 +108,37 @@ export default function App() {
   const [newProvUrl, setNewProvUrl] = useState('https://openrouter.ai/api/v1');
   const [newProvKey, setNewProvKey] = useState('');
   const [newProvModels, setNewProvModels] = useState('google/gemini-3-flash-preview, qwen3.6-27b');
+
+  // Batch Jobs (Night Factory) panel state
+  const [batchJobs, setBatchJobs] = useState<BatchJobsResponse | null>(null);
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const [selectedBatchId, setSelectedBatchId] = useState<string | null>(null);
+  const [showImportBatch, setShowImportBatch] = useState(false);
+  const [importBatchJson, setImportBatchJson] = useState('');
+  const [importingBatch, setImportingBatch] = useState(false);
+
+  const loadBatchJobs = async () => {
+    setBatchLoading(true);
+    setBatchError(null);
+    try {
+      const data = await fetchBatchJobs();
+      setBatchJobs(data);
+      if (data.batches.length > 0 && !selectedBatchId) {
+        setSelectedBatchId(data.batches[0].batch_id);
+      }
+    } catch (err) {
+      setBatchError(err instanceof Error ? err.message : 'Failed to load batch jobs');
+    } finally {
+      setBatchLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    if (view === 'batches') {
+      void loadBatchJobs();
+    }
+  }, [view]);
 
   // MCP Gateway panel state
   const [showAddMCP, setShowAddMCP] = useState(false);
@@ -2888,6 +2922,242 @@ export default function App() {
           })()}
 
           {/* ==================== LIBRARY VIEW ==================== */}
+          {view === 'batches' && (() => {
+            const batches = batchJobs?.batches ?? [];
+            const activeBatch = batches.find((b) => b.batch_id === selectedBatchId) ?? batches[0] ?? null;
+            const totalPassed = batches.reduce((acc, b) => acc + b.completed_tasks, 0);
+            const totalFailed = batches.reduce((acc, b) => acc + b.failed_tasks, 0);
+            const totalEscalated = batches.reduce((acc, b) => acc + b.escalated_tasks, 0);
+
+            const handleIngest = async () => {
+              if (!importBatchJson.trim()) return;
+              setImportingBatch(true);
+              setBatchError(null);
+              try {
+                await ingestBatchReport(importBatchJson.trim());
+                setImportBatchJson('');
+                setShowImportBatch(false);
+                await loadBatchJobs();
+              } catch (err) {
+                setBatchError(err instanceof Error ? err.message : 'Failed to ingest batch report JSON');
+              } finally {
+                setImportingBatch(false);
+              }
+            };
+
+            return (
+              <div className="space-y-6">
+                <div className="flex items-start justify-between gap-3 flex-wrap">
+                  <div>
+                    <h1 className="text-base font-semibold text-zinc-100">Batch Jobs (Night Factory)</h1>
+                    <p className="text-xs text-zinc-400 mt-0.5">
+                      Per-batch &amp; per-task attribution from <code className="text-sky-300">X-Batch-Id</code> / <code className="text-sky-300">X-Task-Id</code> merged with GemLatch acceptance gates, isolation branches, and escalation telemetry.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <button
+                      onClick={() => setShowImportBatch((v) => !v)}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      Import Report JSON
+                    </button>
+                    <button
+                      onClick={() => void loadBatchJobs()}
+                      disabled={batchLoading}
+                      className="inline-flex items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-zinc-800 disabled:opacity-50"
+                    >
+                      <RefreshCw className={`h-3.5 w-3.5 ${batchLoading ? 'animate-spin' : ''}`} />
+                      Refresh
+                    </button>
+                  </div>
+                </div>
+
+                {batchError && (
+                  <div className="rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                    {batchError}
+                  </div>
+                )}
+
+                {showImportBatch && (
+                  <div className="rounded-lg border border-zinc-800 bg-zinc-900/70 p-4 space-y-3">
+                    <div className="text-xs font-medium text-zinc-200">
+                      Paste a GemLatch <code className="text-sky-300">delegate-batch</code> or <code className="text-sky-300">delegate</code> JSON report to merge with Switchyard live cost logs:
+                    </div>
+                    <textarea
+                      value={importBatchJson}
+                      onChange={(e) => setImportBatchJson(e.target.value)}
+                      rows={6}
+                      placeholder='{"batch_id": "night_20261219", "status": "completed", "items": [...]}'
+                      className="w-full rounded-md border border-zinc-700 bg-zinc-950 p-2.5 font-mono text-xs text-zinc-200 focus:border-sky-500 focus:outline-none"
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        onClick={() => setShowImportBatch(false)}
+                        className="rounded-md px-3 py-1.5 text-xs text-zinc-400 hover:text-zinc-200"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        onClick={() => void handleIngest()}
+                        disabled={importingBatch || !importBatchJson.trim()}
+                        className="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+                      >
+                        {importingBatch ? 'Importing...' : 'Ingest & Merge'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+                  <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                    <div className="text-[11px] text-zinc-400">Batches</div>
+                    <div className="mt-1 text-lg font-semibold text-zinc-100">{batchJobs?.total_batches ?? 0}</div>
+                  </div>
+                  <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                    <div className="text-[11px] text-zinc-400">Tasks Passed / Failed</div>
+                    <div className="mt-1 text-lg font-semibold">
+                      <span className="text-emerald-400">{totalPassed}</span>
+                      <span className="text-zinc-500 mx-1">/</span>
+                      <span className="text-rose-400">{totalFailed}</span>
+                    </div>
+                  </div>
+                  <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                    <div className="text-[11px] text-zinc-400">Escalated</div>
+                    <div className="mt-1 text-lg font-semibold text-amber-300">{totalEscalated}</div>
+                  </div>
+                  <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                    <div className="text-[11px] text-zinc-400">Total Tokens</div>
+                    <div className="mt-1 text-lg font-semibold text-zinc-100">{(batchJobs?.total_tokens ?? 0).toLocaleString()}</div>
+                  </div>
+                  <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 p-3">
+                    <div className="text-[11px] text-zinc-400">Attributed Cost</div>
+                    <div className="mt-1 text-lg font-semibold text-emerald-300">${(batchJobs?.total_cost_usd ?? 0).toFixed(4)}</div>
+                  </div>
+                </div>
+
+                {batches.length === 0 ? (
+                  <div className="rounded-lg border border-dashed border-zinc-800 bg-zinc-900/30 p-8 text-center space-y-2">
+                    <div className="text-sm font-medium text-zinc-300">No batch jobs recorded yet</div>
+                    <p className="text-xs text-zinc-500 max-w-lg mx-auto">
+                      Run <code className="text-sky-300">gemlatch delegate --backend api --api-model free_route --isolate</code> or <code className="text-sky-300">gemlatch delegate-batch --backend api</code> against Switchyard, or import a GemLatch report JSON above.
+                    </p>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {batches.map((b) => {
+                        const selected = activeBatch?.batch_id === b.batch_id;
+                        return (
+                          <button
+                            key={b.batch_id}
+                            onClick={() => setSelectedBatchId(b.batch_id)}
+                            className={`rounded-md border px-3 py-1.5 text-xs font-medium transition ${
+                              selected
+                                ? 'border-sky-500/60 bg-sky-500/15 text-sky-200'
+                                : 'border-zinc-800 bg-zinc-900/60 text-zinc-400 hover:text-zinc-200'
+                            }`}
+                          >
+                            <span>{b.batch_id}</span>
+                            <span className="ml-2 text-[10px] text-zinc-400">
+                              {b.completed_tasks}/{b.total_tasks} · ${b.total_cost_usd.toFixed(4)}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    {activeBatch && (
+                      <div className="rounded-lg border border-zinc-800 bg-zinc-900/60 overflow-hidden">
+                        <div className="flex items-center justify-between px-4 py-2.5 border-b border-zinc-800 bg-zinc-950/40 text-xs">
+                          <div className="flex items-center gap-2">
+                            <span className="font-semibold text-zinc-100">{activeBatch.batch_id}</span>
+                            <span className="rounded bg-zinc-800 px-1.5 py-0.5 text-[10px] text-zinc-300">{activeBatch.source}</span>
+                            <span className="text-zinc-500">{activeBatch.total_requests} reqs · {activeBatch.total_tokens.toLocaleString()} tok</span>
+                          </div>
+                          <div className="text-zinc-400">{activeBatch.updated_at || ''}</div>
+                        </div>
+                        <div className="overflow-x-auto">
+                          <table className="w-full text-left text-xs">
+                            <thead className="border-b border-zinc-800 text-[11px] text-zinc-400 bg-zinc-950/20">
+                              <tr>
+                                <th className="px-3 py-2 font-medium">Task</th>
+                                <th className="px-3 py-2 font-medium">Status / Gate</th>
+                                <th className="px-3 py-2 font-medium">Models</th>
+                                <th className="px-3 py-2 font-medium">Branch &amp; Diff</th>
+                                <th className="px-3 py-2 font-medium text-right">Reqs</th>
+                                <th className="px-3 py-2 font-medium text-right">Tokens</th>
+                                <th className="px-3 py-2 font-medium text-right">Cost</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-zinc-800/70">
+                              {activeBatch.tasks.map((t) => {
+                                const ok = t.status === 'completed' || t.exit_code === 0;
+                                const failed = t.status === 'failed' || t.status === 'timed_out' || (t.exit_code !== undefined && t.exit_code !== 0);
+                                return (
+                                  <tr key={t.task_id} className="hover:bg-zinc-800/30 align-top">
+                                    <td className="px-3 py-2.5">
+                                      <div className="font-mono text-zinc-100">{t.item_id || t.task_id}</div>
+                                      {t.item_id && t.item_id !== t.task_id && (
+                                        <div className="font-mono text-[10px] text-zinc-500">{t.task_id}</div>
+                                      )}
+                                      {t.summary && (
+                                        <div className="text-[11px] text-zinc-400 mt-0.5 max-w-xs truncate" title={t.summary}>{t.summary}</div>
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2.5 space-y-1">
+                                      <span className={`inline-block rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                                        ok
+                                          ? 'bg-emerald-500/15 text-emerald-300 border border-emerald-500/30'
+                                          : failed
+                                          ? 'bg-rose-500/15 text-rose-300 border border-rose-500/30'
+                                          : 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                                      }`}>
+                                        {t.status}
+                                      </span>
+                                      {t.acceptance_passed !== undefined && (
+                                        <div className={`text-[10px] ${t.acceptance_passed ? 'text-emerald-400' : 'text-rose-400'}`}>
+                                          gate: {t.acceptance_passed ? 'pass' : 'fail'}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2.5">
+                                      <div className="flex flex-wrap gap-1">
+                                        {(t.models_used || []).map((m) => (
+                                          <span key={m} className="rounded bg-zinc-800 px-1.5 py-0.5 font-mono text-[10px] text-zinc-200">{m}</span>
+                                        ))}
+                                      </div>
+                                      {t.escalated_from && (
+                                        <div className="text-[10px] text-amber-300 mt-1">
+                                          escalated from {t.escalated_from}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2.5">
+                                      {t.isolation_branch && (
+                                        <div className="font-mono text-[11px] text-sky-300">{t.isolation_branch}</div>
+                                      )}
+                                      {t.git_diff_stat && (
+                                        <div className="font-mono text-[10px] text-zinc-400 mt-0.5 max-w-xs truncate" title={t.git_diff_stat}>{t.git_diff_stat}</div>
+                                      )}
+                                    </td>
+                                    <td className="px-3 py-2.5 text-right font-mono text-zinc-300">{t.requests}</td>
+                                    <td className="px-3 py-2.5 text-right font-mono text-zinc-300">{t.tokens.toLocaleString()}</td>
+                                    <td className="px-3 py-2.5 text-right font-mono text-emerald-300">${t.cost_usd.toFixed(4)}</td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
           {view === 'library' && (
             <div className="space-y-6">
               <div>

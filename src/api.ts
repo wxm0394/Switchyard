@@ -1,4 +1,5 @@
 import type {
+  BatchJobsResponse,
   AdaptiveOverviewState,
   AgentItem,
   AliasMode,
@@ -739,5 +740,16 @@ export async function refreshMCPServer(id: string): Promise<{
 }> {
   return gatewayFetch(`/api/gateway/mcp/servers/${encodeURIComponent(id)}/refresh`, {
     method: 'POST',
+  });
+}
+
+export async function fetchBatchJobs(): Promise<BatchJobsResponse> {
+  return gatewayFetch<BatchJobsResponse>('/api/gateway/batches');
+}
+
+export async function ingestBatchReport(reportJson: string): Promise<{ ingested: boolean; batch_id?: string }> {
+  return gatewayFetch('/api/gateway/batches/ingest', {
+    method: 'POST',
+    body: reportJson,
   });
 }

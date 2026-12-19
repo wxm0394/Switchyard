@@ -334,7 +334,7 @@ func (s *SQLiteStore) UpdateCircuit(routeID, state, opens string, timeouts, five
 }
 
 func (s *SQLiteStore) AddAudit(row AuditRow) error {
-	_, err := s.db.Exec(`INSERT INTO audit_logs (request_id, timestamp, session_key, client_token_id, client_token_name, detected_task_type, is_private, selected_provider_key_id, selected_route_id, selected_model_id, failover_chain_json, estimated_tokens, billed_tokens, cost_usd, usage_source, latency_ms, ttft_ms, status_code, validator_result, preview_prompt, requested_model, swarm_group_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, row.RequestID, row.Timestamp, row.SessionKey, row.ClientTokenID, row.ClientTokenName, row.DetectedTaskType, boolToInt(row.IsPrivate), row.SelectedProviderKeyID, row.SelectedRouteID, row.SelectedModelID, row.FailoverChainJSON, row.EstimatedTokens, row.BilledTokens, row.CostUSD, row.UsageSource, row.LatencyMs, row.TTFTMs, row.StatusCode, row.ValidatorResult, row.PreviewPrompt, row.RequestedModel, nullString(row.SwarmGroupID))
+	_, err := s.db.Exec(`INSERT INTO audit_logs (request_id, timestamp, session_key, client_token_id, client_token_name, detected_task_type, is_private, selected_provider_key_id, selected_route_id, selected_model_id, failover_chain_json, estimated_tokens, billed_tokens, cost_usd, usage_source, latency_ms, ttft_ms, status_code, validator_result, preview_prompt, requested_model, swarm_group_id, batch_id, task_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, row.RequestID, row.Timestamp, row.SessionKey, row.ClientTokenID, row.ClientTokenName, row.DetectedTaskType, boolToInt(row.IsPrivate), row.SelectedProviderKeyID, row.SelectedRouteID, row.SelectedModelID, row.FailoverChainJSON, row.EstimatedTokens, row.BilledTokens, row.CostUSD, row.UsageSource, row.LatencyMs, row.TTFTMs, row.StatusCode, row.ValidatorResult, row.PreviewPrompt, row.RequestedModel, nullString(row.SwarmGroupID), nullString(row.BatchID), nullString(row.TaskID))
 	if err != nil {
 		return err
 	}
@@ -343,7 +343,7 @@ func (s *SQLiteStore) AddAudit(row AuditRow) error {
 }
 
 func (s *SQLiteStore) ListAudit(limit, offset int) ([]AuditRow, error) {
-	rows, err := s.db.Query(`SELECT request_id, timestamp, session_key, client_token_id, client_token_name, detected_task_type, is_private, selected_provider_key_id, selected_route_id, selected_model_id, failover_chain_json, estimated_tokens, billed_tokens, usage_source, latency_ms, ttft_ms, status_code, validator_result, preview_prompt, requested_model, swarm_group_id FROM audit_logs ORDER BY timestamp DESC, rowid DESC LIMIT ? OFFSET ?`, limit, offset)
+	rows, err := s.db.Query(`SELECT request_id, timestamp, session_key, client_token_id, client_token_name, detected_task_type, is_private, selected_provider_key_id, selected_route_id, selected_model_id, failover_chain_json, estimated_tokens, billed_tokens, cost_usd, usage_source, latency_ms, ttft_ms, status_code, validator_result, preview_prompt, requested_model, swarm_group_id, batch_id, task_id FROM audit_logs ORDER BY timestamp DESC, rowid DESC LIMIT ? OFFSET ?`, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -352,14 +352,21 @@ func (s *SQLiteStore) ListAudit(limit, offset int) ([]AuditRow, error) {
 	for rows.Next() {
 		var r AuditRow
 		var priv int
-		var req, sgid sql.NullString
+		var req, sgid, bid, tid sql.NullString
 		var ttft sql.NullInt64
-		if err := rows.Scan(&r.RequestID, &r.Timestamp, &r.SessionKey, &r.ClientTokenID, &r.ClientTokenName, &r.DetectedTaskType, &priv, &r.SelectedProviderKeyID, &r.SelectedRouteID, &r.SelectedModelID, &r.FailoverChainJSON, &r.EstimatedTokens, &r.BilledTokens, &r.UsageSource, &r.LatencyMs, &ttft, &r.StatusCode, &r.ValidatorResult, &r.PreviewPrompt, &req, &sgid); err != nil {
+		var costUSD sql.NullFloat64
+		if err := rows.Scan(&r.RequestID, &r.Timestamp, &r.SessionKey, &r.ClientTokenID, &r.ClientTokenName, &r.DetectedTaskType, &priv, &r.SelectedProviderKeyID, &r.SelectedRouteID, &r.SelectedModelID, &r.FailoverChainJSON, &r.EstimatedTokens, &r.BilledTokens, &costUSD, &r.UsageSource, &r.LatencyMs, &ttft, &r.StatusCode, &r.ValidatorResult, &r.PreviewPrompt, &req, &sgid, &bid, &tid); err != nil {
 			return nil, err
 		}
 		r.IsPrivate = intToBool(priv)
 		r.RequestedModel = req.String
 		r.SwarmGroupID = sgid.String
+		r.BatchID = bid.String
+		r.TaskID = tid.String
+		if costUSD.Valid {
+			v := costUSD.Float64
+			r.CostUSD = &v
+		}
 		if ttft.Valid {
 			v := int(ttft.Int64)
 			r.TTFTMs = &v
