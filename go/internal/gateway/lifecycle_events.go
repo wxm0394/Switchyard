@@ -48,6 +48,7 @@ type LifecycleDeliveryResult struct {
 type LifecycleEventSink struct {
 	mu           sync.Mutex
 	events       []OfferLifecycleEvent
+	lastEmitted  map[string]time.Time
 	jsonlPath    string
 	webhookURL   string
 	webhookToken string
@@ -366,4 +367,42 @@ func (g *Gateway) handleLifecycleEvents(w http.ResponseWriter, r *http.Request) 
 	default:
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
 	}
+}
+
+// emitLifecycleForFailure is the automatic trigger: called from applyFailure
+// for every upstream candidate failure. Classifies the failure, throttles
+// repeats per provider/model/event to one per hour, and emits async so the
+// request path never blocks on JSONL/webhook delivery.
+func (g *Gateway) emitLifecycleForFailure(cand scheduler.Candidate, status int, errMsg string) {
+	event, ok := ClassifyProbeFailure(status, errMsg, false)
+	if !ok {
+		return
+	}
+	ev := OfferLifecycleEvent{
+		ProviderID: InferProviderSlug(cand.Route),
+		ModelID:    cand.Route.UpstreamModel,
+		Event:      event,
+		HTTPStatus: status,
+		Reason:     errMsg,
+	}
+	if ev.ModelID == "" {
+		ev.ModelID = cand.Route.ModelID
+	}
+	sink := g.getLifecycleSink()
+	key := ev.ProviderID + "|" + ev.ModelID + "|" + ev.Event
+	sink.mu.Lock()
+	if sink.lastEmitted == nil {
+		sink.lastEmitted = map[string]time.Time{}
+	}
+	if last, seen := sink.lastEmitted[key]; seen && time.Since(last) < time.Hour {
+		sink.mu.Unlock()
+		return
+	}
+	sink.lastEmitted[key] = time.Now()
+	sink.mu.Unlock()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		_, _ = g.EmitLifecycleEvent(ctx, ev)
+	}()
 }

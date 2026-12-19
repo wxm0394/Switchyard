@@ -1335,6 +1335,7 @@ func clamp01(v float64) float64 {
 
 func (g *Gateway) applyFailure(cand scheduler.Candidate, uerr *upstream.Error, status int, latency int) {
 	g.releaseHalfOpen(cand.Route.ID)
+	g.emitLifecycleForFailure(cand, status, uerr.Message)
 	// Metric only for non-penalising categories.
 	switch uerr.Category {
 	case upstream.CategoryUnsupportedParam, upstream.CategoryBadRequest, upstream.CategoryContextOverflow:
