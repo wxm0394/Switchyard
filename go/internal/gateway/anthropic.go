@@ -31,7 +31,6 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
 
@@ -134,8 +133,12 @@ func (g *Gateway) authenticateAnthropic(w http.ResponseWriter, r *http.Request) 
 // error shape; the request is translated to OpenAI shape and handed
 // to the shared serveChat pipeline with format "anthropic".
 func (g *Gateway) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request) {
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 10*1024*1024))
+	bodyBytes, err := readBounded(r.Body, maxChatBodyBytes(), "anthropic request body")
 	if err != nil {
+		if isByteBudgetError(err) {
+			anthropicError(w, http.StatusRequestEntityTooLarge, err.Error(), "invalid_request_error")
+			return
+		}
 		anthropicError(w, 400, "failed to read body", "invalid_request_error")
 		return
 	}
@@ -162,8 +165,12 @@ func (g *Gateway) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request
 // the gateway's prompt estimate (same calibration as the chat path),
 // not an upstream tokenizer count, and it never calls an upstream.
 func (g *Gateway) HandleAnthropicCountTokens(w http.ResponseWriter, r *http.Request) {
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, 10*1024*1024))
+	bodyBytes, err := readBounded(r.Body, maxChatBodyBytes(), "anthropic request body")
 	if err != nil {
+		if isByteBudgetError(err) {
+			anthropicError(w, http.StatusRequestEntityTooLarge, err.Error(), "invalid_request_error")
+			return
+		}
 		anthropicError(w, 400, "failed to read body", "invalid_request_error")
 		return
 	}

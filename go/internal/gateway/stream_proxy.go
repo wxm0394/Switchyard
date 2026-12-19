@@ -246,7 +246,7 @@ func (g *Gateway) callUpstreamStream(
 	defer stopCancelWatch()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(resp.Body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, defaultMaxUpstreamErrBytes))
 		var parsed struct {
 			Error struct {
 				Param string `json:"param"`

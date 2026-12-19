@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"encoding/json"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -127,8 +126,12 @@ func (g *Gateway) handleIngestBatchReport(w http.ResponseWriter, r *http.Request
 		writeJSON(w, http.StatusMethodNotAllowed, map[string]interface{}{"error": "method not allowed"})
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 4*1024*1024))
+	body, err := readBounded(r.Body, defaultMaxBatchReportBytes, "batch report body")
 	if err != nil {
+		if isByteBudgetError(err) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, map[string]interface{}{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusBadRequest, map[string]interface{}{"error": "read body: " + err.Error()})
 		return
 	}
