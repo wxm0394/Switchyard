@@ -218,36 +218,21 @@ func matchLocalProviderKey(
 		}
 	}
 
+	// Exact binding only: explicit provider_key_bindings (above) or a unique
+	// exact base_url match. Never match by key-name substrings: a key named
+	// e.g. "Kaggle GPU (Qwen3.6)" must not bind aliyun_qwen offers.
 	offerBase := normalizeBaseURL(offer.BaseURL)
 	if offerBase != "" && !strings.Contains(offerBase, "{") {
+		var match *scheduler.ProviderKey
 		for i := range keys {
 			if normalizeBaseURL(keys[i].BaseURL) == offerBase {
-				return &keys[i]
+				if match != nil {
+					return nil // ambiguous: multiple keys share this base_url
+				}
+				match = &keys[i]
 			}
 		}
-	}
-
-	// Fallback: match by stable provider slug or route prefix in key name
-	candidates := []string{strings.ToLower(offer.ProviderID), strings.ToLower(offerRoutePrefix(offer))}
-	if offer.ProviderID == "aliyun_qwen" {
-		candidates = append(candidates, "dashscope", "qwen", "aliyun")
-	} else if offer.ProviderID == "zhipu_glm" {
-		candidates = append(candidates, "zhipu", "bigmodel", "glm")
-	} else if offer.ProviderID == "google_gemini" {
-		candidates = append(candidates, "gemini")
-	} else if offer.ProviderID == "nvidia_nim" {
-		candidates = append(candidates, "nvidia")
-	} else if offer.ProviderID == "cloudflare_workers_ai" {
-		candidates = append(candidates, "cloudflare")
-	}
-
-	for i := range keys {
-		kName := strings.ToLower(keys[i].Name)
-		for _, tok := range candidates {
-			if tok != "" && strings.Contains(kName, tok) {
-				return &keys[i]
-			}
-		}
+		return match
 	}
 	return nil
 }
