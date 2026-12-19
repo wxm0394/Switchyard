@@ -307,3 +307,31 @@ func TestHandleOffersPlan_OversizedBodyReturns413(t *testing.T) {
 		t.Fatalf("expected 413, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestMatchLocalProviderKeyExactOnly(t *testing.T) {
+	keys := []scheduler.ProviderKey{
+		{ID: "k1", Name: "Kaggle GPU (30h/week - Qwen3.6-35B-A3B)", BaseURL: "https://kaggle.example/v1"},
+		{ID: "k2", Name: "openference Key (DeepSeek-V4.1-Flash-Free)", BaseURL: "https://openference.example/v1"},
+		{ID: "k3", Name: "Mistral Key", BaseURL: "https://api.mistral.ai/v1"},
+		{ID: "k4", Name: "openrouter-a", BaseURL: "https://openrouter.ai/api/v1"},
+		{ID: "k5", Name: "openrouter-b", BaseURL: "https://openrouter.ai/api/v1/"},
+	}
+	// Name substring must not bind.
+	if got := matchLocalProviderKey(OfferRecord{ProviderID: "aliyun_qwen", BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1"}, keys, nil); got != nil {
+		t.Fatalf("aliyun_qwen bound by name to %q", got.Name)
+	}
+	if got := matchLocalProviderKey(OfferRecord{ProviderID: "deepseek", BaseURL: "https://api.deepseek.com/v1"}, keys, nil); got != nil {
+		t.Fatalf("deepseek bound by name to %q", got.Name)
+	}
+	// Unique exact base_url binds.
+	if got := matchLocalProviderKey(OfferRecord{ProviderID: "mistral", BaseURL: "https://api.mistral.ai/v1/"}, keys, nil); got == nil || got.ID != "k3" {
+		t.Fatalf("mistral exact base_url not bound: %+v", got)
+	}
+	// Ambiguous base_url does not bind without explicit binding.
+	if got := matchLocalProviderKey(OfferRecord{ProviderID: "openrouter", BaseURL: "https://openrouter.ai/api/v1"}, keys, nil); got != nil {
+		t.Fatalf("ambiguous base_url bound to %q", got.Name)
+	}
+	if got := matchLocalProviderKey(OfferRecord{ProviderID: "openrouter", BaseURL: "https://openrouter.ai/api/v1"}, keys, map[string]string{"openrouter": "k5"}); got == nil || got.ID != "k5" {
+		t.Fatalf("explicit binding not honored: %+v", got)
+	}
+}
