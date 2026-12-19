@@ -7,6 +7,7 @@ export type ViewId =
   | 'usage'
   | 'mcp'
   | 'batches'
+  | 'doctor'
   | 'library'
   | 'settings';
 
@@ -403,4 +404,34 @@ export interface BatchJobsResponse {
   total_cost_usd: number;
   total_tokens: number;
   reports_dir?: string;
+}
+
+export type DoctorCheckStatus = 'pass' | 'warn' | 'fail' | 'skip';
+
+export interface DoctorCheckItem {
+  name: string;
+  category: string;
+  status: DoctorCheckStatus;
+  detail: string;
+  hint?: string;
+  latency_ms?: number;
+}
+
+export interface DoctorSummary {
+  pass: number;
+  warn: number;
+  fail: number;
+  skip: number;
+  total: number;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  health: 'healthy' | 'degraded' | 'unhealthy' | string;
+  checked_at: string;
+  duration_ms: number;
+  live_probe: boolean;
+  summary: DoctorSummary;
+  checks: DoctorCheckItem[];
+  next_steps: string[];
 }

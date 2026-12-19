@@ -19,18 +19,6 @@ import (
 	"github.com/wxm0394/Switchyard/internal/upstream"
 )
 
-// streamIdleChunkTimeout is the per-chunk idle watchdog timeout once a
-// stream has committed its first valid content chunk. As long as the
-// upstream keeps emitting tokens within this window, long generations
-// will never be killed by a fixed total-request timeout.
-var streamIdleChunkTimeout = 20 * time.Second
-
-// streamMaxPreCommitThinking caps total wall-clock time a streaming candidate
-// may spend emitting reasoning_content/reasoning deltas before producing its
-// first real content or tool_call delta. Prevents runaway thinking loops from
-// resetting the idle watchdog indefinitely without failing over.
-var streamMaxPreCommitThinking = 90 * time.Second
-
 // sharedUpstreamTransport pools connections across upstream calls with a
 // higher per-host idle limit than http.DefaultTransport (which defaults to 2),
 // avoiding repeated TLS handshakes during concurrent streaming or fan-out.
@@ -193,18 +181,9 @@ func (g *Gateway) callUpstreamStream(
 	reqCtx, cancelReq := context.WithCancel(ctx)
 	defer cancelReq()
 
-	firstTokenTimeout := time.Duration(firstTokenTimeoutMs) * time.Millisecond
-	if firstTokenTimeout <= 0 {
-		firstTokenTimeout = 30 * time.Second
-	}
-	if idleChunkTimeout <= 0 {
-		idleChunkTimeout = streamIdleChunkTimeout
-	}
-
-	var watchdogFired atomic.Bool
+	wdCfg := effectiveStreamWatchdogConfig(firstTokenTimeoutMs, idleChunkTimeout)
 	var respBodyToClose atomic.Pointer[io.ReadCloser]
-	watchdog := time.AfterFunc(firstTokenTimeout, func() {
-		watchdogFired.Store(true)
+	watchdog := newStreamWatchdog(wdCfg, reqStart, func(_ streamWatchdogPhase, _ string) {
 		cancelReq()
 		if bp := respBodyToClose.Load(); bp != nil && *bp != nil {
 			_ = (*bp).Close()
@@ -230,12 +209,16 @@ func (g *Gateway) callUpstreamStream(
 		g.ObserveUpstreamRateLimitHeaders(cand.Key.ID, resp.Header)
 	}
 	if err != nil {
-		if ctx.Err() != nil && !watchdogFired.Load() {
+		if ctx.Err() != nil && !watchdog.Fired() {
 			return streamResult{clientAborted: true}
 		}
-		if watchdogFired.Load() || errors.Is(err, context.DeadlineExceeded) {
+		if watchdog.Fired() || errors.Is(err, context.DeadlineExceeded) {
+			_, reason := watchdog.FiredInfo()
+			if reason == "" {
+				reason = fmt.Sprintf("upstream stream timed out in phase=connect (%v)", wdCfg.ConnectTimeout)
+			}
 			return streamResult{
-				upstreamErr: &upstream.Error{Category: upstream.CategoryTimeout, Message: fmt.Sprintf("upstream stream timed out before first content (%v)", firstTokenTimeout)},
+				upstreamErr: &upstream.Error{Category: upstream.CategoryTimeout, Message: reason},
 			}
 		}
 		if ne, ok := err.(net.Error); ok && ne.Timeout() {
@@ -250,6 +233,11 @@ func (g *Gateway) callUpstreamStream(
 	rc := resp.Body
 	respBodyToClose.Store(&rc)
 	defer resp.Body.Close()
+	if err := watchdog.OnConnected(); err != nil {
+		return streamResult{
+			upstreamErr: &upstream.Error{Category: upstream.CategoryTimeout, Message: err.Error()},
+		}
+	}
 
 	// Ensure client disconnect immediately unblocks any pending ReadString.
 	stopCancelWatch := context.AfterFunc(ctx, func() {
@@ -296,8 +284,8 @@ func (g *Gateway) callUpstreamStream(
 		w.Header().Set("X-Accel-Buffering", "no")
 		w.Header().Set("X-Gateway-TTFT-Ms", strconv.Itoa(res.ttftMs))
 		w.WriteHeader(200)
-		// Switch watchdog from first-token deadline to per-chunk idle timeout.
-		watchdog.Reset(idleChunkTimeout)
+		// Transition watchdog to Phase 4 (post-commit sliding idle + max total cap).
+		_ = watchdog.OnCommit()
 
 		if format == "anthropic" {
 			tr = newAnthropicStreamTranslator(displayModel, estPromptTokens)
@@ -343,34 +331,29 @@ func (g *Gateway) callUpstreamStream(
 				if hasContent {
 					commit()
 				} else if hasReasoning {
-					// Thinking/reasoning models emit reasoning_content/reasoning
-					// deltas before final content. Reset the idle watchdog so active
-					// thinking is not killed by firstTokenTimeout, while enforcing a
-					// hard total pre-commit thinking cap (default 90s) so runaway
-					// reasoning loops fail over cleanly to the next candidate.
-					thinkingCap := streamMaxPreCommitThinking
-					if thinkingCap <= 0 {
-						thinkingCap = 90 * time.Second
-					}
-					remaining := thinkingCap - time.Since(reqStart)
-					if remaining <= 0 {
+					// Phase 3 (thinking): slide idle timer on each reasoning delta while
+					// strictly enforcing MaxThinkingDuration so runaway loops fail over.
+					if err := watchdog.OnThinkingDelta(); err != nil {
 						cancelReq()
 						_ = resp.Body.Close()
 						res.upstreamErr = &upstream.Error{
 							Category: upstream.CategoryTimeout,
-							Message:  fmt.Sprintf("upstream exceeded pre-commit thinking cap (%v) without emitting content", thinkingCap),
+							Message:  err.Error(),
 						}
 						return res
 					}
-					nextWait := idleChunkTimeout
-					if remaining < nextWait {
-						nextWait = remaining
-					}
-					watchdog.Reset(nextWait)
 				}
 			} else {
-				// Reset per-chunk idle watchdog on every received line.
-				watchdog.Reset(idleChunkTimeout)
+				// Phase 4 (streaming): slide idle timer while enforcing MaxTotalDuration.
+				if err := watchdog.OnStreamChunk(); err != nil {
+					cancelReq()
+					_ = resp.Body.Close()
+					if format == "anthropic" && tr != nil {
+						_, _ = w.Write(tr.Finish())
+						flush()
+					}
+					return res
+				}
 				if format == "anthropic" {
 					if out := tr.FeedLine(line); len(out) > 0 {
 						_, _ = w.Write(out)
@@ -403,12 +386,16 @@ func (g *Gateway) callUpstreamStream(
 			}
 			// Non-EOF read error.
 			if !res.committed {
-				if ctx.Err() != nil && !watchdogFired.Load() {
+				if ctx.Err() != nil && !watchdog.Fired() {
 					res.clientAborted = true
 					return res
 				}
-				if watchdogFired.Load() {
-					res.upstreamErr = &upstream.Error{Category: upstream.CategoryTimeout, Message: fmt.Sprintf("upstream stream timed out before first content (%v)", firstTokenTimeout)}
+				if watchdog.Fired() {
+					_, reason := watchdog.FiredInfo()
+					if reason == "" {
+						reason = fmt.Sprintf("upstream stream timed out before first content (%v)", wdCfg.FirstTokenTimeout)
+					}
+					res.upstreamErr = &upstream.Error{Category: upstream.CategoryTimeout, Message: reason}
 					return res
 				}
 				res.upstreamErr = &upstream.Error{Category: upstream.CategoryServerError, Message: readErr.Error()}
@@ -416,7 +403,7 @@ func (g *Gateway) callUpstreamStream(
 			}
 			// Already committed: cannot fail over. Close Anthropic stream cleanly
 			// if client is still connected.
-			if ctx.Err() != nil && !watchdogFired.Load() {
+			if ctx.Err() != nil && !watchdog.Fired() {
 				res.clientAborted = true
 			} else if format == "anthropic" && tr != nil {
 				_, _ = w.Write(tr.Finish())
