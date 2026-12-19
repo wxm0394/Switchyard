@@ -60,6 +60,9 @@ type Gateway struct {
 
 	mcpMu              sync.Mutex
 	mcpState           *mcpRuntime
+
+	lifecycleMu        sync.Mutex
+	lifecycleSink      *LifecycleEventSink
 }
 
 type rateWindow struct {
