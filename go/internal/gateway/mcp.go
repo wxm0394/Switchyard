@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -147,8 +148,8 @@ func writeMCPRPC(w http.ResponseWriter, status int, resp mcpRPCResponse) {
 func setMCPCORSHeaders(w http.ResponseWriter) {
 	w.Header().Set("Access-Control-Allow-Origin", "*")
 	w.Header().Set("Access-Control-Allow-Methods", "POST, OPTIONS")
-	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Mcp-Session-Id")
-	w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id")
+	w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-API-Key, Mcp-Session-Id, X-Switchyard-Compact, X-Switchyard-Compact-Max-Bytes")
+	w.Header().Set("Access-Control-Expose-Headers", "Mcp-Session-Id, X-Switchyard-Compacted, X-Switchyard-Compact-Saved-Bytes, X-Switchyard-Compact-Framework")
 }
 
 // authenticateMCPClient validates a Switchyard client token from either
@@ -269,6 +270,16 @@ func (g *Gateway) HandleMCP(w http.ResponseWriter, r *http.Request) {
 		if rpcErr != nil {
 			writeMCPRPC(w, http.StatusOK, mcpRPCResponse{ID: req.ID, Error: rpcErr})
 			return
+		}
+		compactOpts := mcpCompactOptionsFromRequest(r)
+		if compactOpts.Enabled {
+			if stats := compactMCPToolResult(res, compactOpts.MaxBytes); stats.Compacted {
+				w.Header().Set("X-Switchyard-Compacted", "true")
+				w.Header().Set("X-Switchyard-Compact-Saved-Bytes", strconv.Itoa(stats.SavedBytes()))
+				if stats.Framework != "" {
+					w.Header().Set("X-Switchyard-Compact-Framework", stats.Framework)
+				}
+			}
 		}
 		writeMCPRPC(w, http.StatusOK, mcpRPCResponse{ID: req.ID, Result: res})
 	case "resources/list":
