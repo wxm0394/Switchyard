@@ -639,6 +639,23 @@ func (g *Gateway) serveChat(w http.ResponseWriter, r *http.Request, raw map[stri
 		g.chatError(w, format, 429, fmt.Sprintf("Rate limit exceeded (%d RPM). Gateway circuit breaker paused request to protect upstream quota.", rpm), "rate_limit_error", "client_rate_limited")
 		return
 	}
+	// Optional context-aware egress redaction shield (controlled via
+	// SWITCHYARD_EGRESS_REDACT or X-Switchyard-Redact: on|strict|off).
+	if rpol := egressRedactPolicyFromRequest(r); rpol.Enabled() {
+		clientSecret := ""
+		if token != nil {
+			clientSecret = token.Token
+		}
+		var hits int
+		bodyBytes, hits = redactOutboundChatPayload(raw, bodyBytes, rpol, clientSecret)
+		if hits > 0 {
+			kindLabel := "context"
+			if rpol.Mode == redactModeStrict {
+				kindLabel = "config"
+			}
+			setRedactionHeaders(w, hits, kindLabel)
+		}
+	}
 	// Parse messages for classification (text parts only, image detection).
 	msgs := parseMessages(raw["messages"])
 	toolsLen := 0
