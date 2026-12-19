@@ -1,5 +1,6 @@
 import type {
   BatchJobsResponse,
+  DoctorReport,
   AdaptiveOverviewState,
   AgentItem,
   AliasMode,
@@ -752,4 +753,9 @@ export async function ingestBatchReport(reportJson: string): Promise<{ ingested:
     method: 'POST',
     body: reportJson,
   });
+}
+
+export async function fetchDoctorReport(liveProbe = false): Promise<DoctorReport> {
+  const qs = liveProbe ? '?probe=1' : '';
+  return gatewayFetch<DoctorReport>(`/api/gateway/doctor${qs}`);
 }

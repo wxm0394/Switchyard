@@ -62,6 +62,7 @@ func (g *Gateway) RegisterAdmin(mux *http.ServeMux, guard AdminGuardConfig) {
 	mux.HandleFunc("/api/gateway/tokens/", admin(g.handleTokenByID))
 	mux.HandleFunc("/api/gateway/aliases", admin(g.handleAliases))
 	mux.HandleFunc("/api/gateway/aliases/", admin(g.handleAliasByID))
+	mux.HandleFunc("/api/gateway/doctor", admin(g.handleDoctor))
 	mux.HandleFunc("/api/gateway/diagnostics", admin(g.handleDiagnostics))
 	mux.HandleFunc("/api/gateway/diagnostics/cleanup", admin(g.handleDiagnosticsCleanup))
 	mux.HandleFunc("/api/gateway/kaggle/refresh-status", admin(g.handleKaggleStatus))
