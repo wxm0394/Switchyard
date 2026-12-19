@@ -115,6 +115,7 @@ func ClassifyProbeFailure(statusCode int, errMsg string, identityMismatch bool) 
 		return "exhausted", true
 	}
 	if statusCode == http.StatusNotFound ||
+		statusCode == http.StatusGone ||
 		strings.Contains(lower, "model_not_found") ||
 		strings.Contains(lower, "model not found") ||
 		strings.Contains(lower, "does not exist") ||
