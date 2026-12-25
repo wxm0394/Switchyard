@@ -1401,7 +1401,15 @@ func (g *Gateway) applyFailure(cand scheduler.Candidate, uerr *upstream.Error, s
 		_ = g.Store.UpdateKeyState(cand.Key.ID, "disabled", "", false)
 		_ = g.Store.RecordFailure(cand.Route.ID, cand.Key.ID, string(uerr.Category), uerr.Message, latency, false)
 	case upstream.CategoryModelForbidden:
-		_ = g.Store.UpdateRouteState(cand.Route.ID, "unavailable_for_key", time.Now().Add(12*time.Hour).Format(time.RFC3339))
+		// A single upstream 403 is often transient (proxy/quota
+		// flicker — e.g. Kaggle Gemini intermittently 403s while
+		// quota is alive), so lock briefly and let
+		// effectiveStateWithHeal revive the route on its own.
+		// A genuinely forbidden model simply re-403s after the
+		// lock and backs off again; the cost is one probe request
+		// per lock window, versus 12h of a live route being
+		// filtered out of every pool it belongs to.
+		_ = g.Store.UpdateRouteState(cand.Route.ID, "unavailable_for_key", time.Now().Add(10*time.Minute).Format(time.RFC3339))
 		_ = g.Store.RecordFailure(cand.Route.ID, cand.Key.ID, string(uerr.Category), uerr.Message, latency, false)
 	case upstream.CategoryModelGone:
 		// The model is gone for good (HTTP 410: retired/removed upstream).
