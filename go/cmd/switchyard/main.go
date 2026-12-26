@@ -1,22 +1,27 @@
 // Command switchyard runs the Go Switchyard gateway.
 //
 // Environment:
-//   SWITCHYARD_PORT (default 3000), SWITCHYARD_HOST (default 0.0.0.0)
-//   SWITCHYARD_DB_PATH or GATEWAY_DB_PATH (default switchyard.db in cwd;
-//     use :memory: only for smoke tests, never for production)
-//   GATEWAY_MASTER_KEY (64-char hex, else SHA-256 of the string)
-//   GATEWAY_MASTER_KEY_FILE (default /var/lib/railways/master.key)
-//   SWITCHYARD_ADAPTIVE_ROTATION (off|shadow|on, default off)
-//   SWITCHYARD_ADAPTIVE_STATE_PATH (default adaptive_state.json next to the DB)
-//   GATEWAY_ADMIN_PASSWORD, NODE_ENV, GATEWAY_ALLOW_NO_ADMIN_AUTH,
-//   GATEWAY_ADMIN_ORIGINS (comma-separated), GATEWAY_ALLOWED_HOSTS
-//     (comma-separated)
 //
-// Master-key rule (see GO_API_CONTRACT.md §7): if neither
-// GATEWAY_MASTER_KEY nor the master-key file exists, the server
-// FAILS startup loudly and never generates a new key, because a
-// generated key would orphan every existing encrypted provider key.
-// Run with SWITCHYARD_ALLOW_NO_MASTER_KEY=1 only for a fresh,
+//	SWITCHYARD_PORT (default 3000), SWITCHYARD_HOST (default 127.0.0.1;
+//	  set 0.0.0.0 to expose deliberately, e.g. in a container)
+//	SWITCHYARD_DATA_DIR (default ~/.switchyard): holds the DB, master
+//	  key and generated admin password when paths are not set explicitly
+//	SWITCHYARD_DB_PATH or GATEWAY_DB_PATH (default <data dir>/switchyard.db;
+//	  use :memory: only for smoke tests, never for production)
+//	GATEWAY_MASTER_KEY (64-char hex, else SHA-256 of the string)
+//	GATEWAY_MASTER_KEY_FILE (default <data dir>/master.key)
+//	SWITCHYARD_ADAPTIVE_ROTATION (off|shadow|on, default off)
+//	SWITCHYARD_ADAPTIVE_STATE_PATH (default adaptive_state.json next to the DB)
+//	GATEWAY_ADMIN_PASSWORD, NODE_ENV, GATEWAY_ALLOW_NO_ADMIN_AUTH,
+//	GATEWAY_ADMIN_ORIGINS (comma-separated), GATEWAY_ALLOWED_HOSTS
+//	  (comma-separated)
+//
+// Master-key rule (see GO_API_CONTRACT.md §7): on a genuine first run
+// (no provider keys in the DB yet) a master key is generated into the
+// data dir. If the DB already contains provider keys but no master
+// key can be loaded, startup FAILS loudly and never generates a new
+// key, because that would orphan every existing encrypted provider
+// key. Run with SWITCHYARD_ALLOW_NO_MASTER_KEY=1 only for a fresh,
 // empty database with no migrated keys (the flag is refused when
 // the DB already contains provider_keys rows).
 package main
@@ -61,18 +66,9 @@ func splitCSV(v string) []string {
 
 func main() {
 	port := envOr("SWITCHYARD_PORT", "3000")
-	host := envOr("SWITCHYARD_HOST", "0.0.0.0")
-	dbPath := envOr("SWITCHYARD_DB_PATH", envOr("GATEWAY_DB_PATH", "switchyard.db"))
+	host := envOr("SWITCHYARD_HOST", "127.0.0.1")
+	dbPath := envOr("SWITCHYARD_DB_PATH", envOr("GATEWAY_DB_PATH", defaultDBPath()))
 
-	masterKey, err := crypto.LoadMasterKey()
-	if err != nil {
-		if os.Getenv("SWITCHYARD_ALLOW_NO_MASTER_KEY") == "1" {
-			log.Printf("WARNING: running without a master key (SWITCHYARD_ALLOW_NO_MASTER_KEY=1); provider keys cannot be decrypted or created")
-			masterKey = nil
-		} else {
-			log.Fatalf("switchyard: %v", err)
-		}
-	}
 	var st store.Store
 	if dbPath == ":memory:" {
 		st = store.NewMemStore()
@@ -82,13 +78,23 @@ func main() {
 			log.Fatalf("switchyard: open DB %s: %v", dbPath, err)
 		}
 		st = sqlite
-		// Refuse the no-master-key flag when migrated keys exist.
-		if masterKey == nil {
-			keys, _ := st.ListKeys()
-			if len(keys) > 0 {
-				log.Fatalf("switchyard: SWITCHYARD_ALLOW_NO_MASTER_KEY=1 refused: DB already contains %d provider keys", len(keys))
+	}
+	existingKeys, _ := st.ListKeys()
+	masterKey, masterKeyGenerated, err := loadOrGenerateMasterKey(len(existingKeys))
+	if err != nil {
+		if os.Getenv("SWITCHYARD_ALLOW_NO_MASTER_KEY") == "1" {
+			// Refuse the no-master-key flag when migrated keys exist.
+			if len(existingKeys) > 0 {
+				log.Fatalf("switchyard: SWITCHYARD_ALLOW_NO_MASTER_KEY=1 refused: DB already contains %d provider keys", len(existingKeys))
 			}
+			log.Printf("WARNING: running without a master key (SWITCHYARD_ALLOW_NO_MASTER_KEY=1); provider keys cannot be decrypted or created")
+			masterKey = nil
+		} else {
+			log.Fatalf("switchyard: %v", err)
 		}
+	}
+	if masterKeyGenerated {
+		log.Printf("switchyard: first run — generated master key at %s (back it up; losing it orphans stored provider keys)", masterKeyFilePath())
 	}
 	decrypt := func(enc string) (string, error) {
 		if masterKey == nil {
@@ -148,8 +154,15 @@ func main() {
 	mux.HandleFunc("/api/v1/messages/count_tokens", gw.HandleAnthropicCountTokens)
 	mux.HandleFunc("/mcp", gw.HandleMCP)
 	mux.HandleFunc("/api/mcp", gw.HandleMCP)
+	adminPassword, adminPasswordGenerated, err := resolveAdminPassword()
+	if err != nil {
+		log.Fatalf("switchyard: %v", err)
+	}
+	if adminPasswordGenerated {
+		log.Printf("switchyard: first run — admin password generated: %s (stored in %s; set GATEWAY_ADMIN_PASSWORD to override)", adminPassword, filepath.Join(dataDir(), "admin-password.txt"))
+	}
 	guard := gateway.AdminGuardConfig{
-		Password:       strings.TrimSpace(os.Getenv("GATEWAY_ADMIN_PASSWORD")),
+		Password:       adminPassword,
 		Production:     os.Getenv("NODE_ENV") == "production",
 		AllowNoAuth:    strings.ToLower(strings.TrimSpace(os.Getenv("GATEWAY_ALLOW_NO_ADMIN_AUTH"))) == "true",
 		AllowedHosts:   splitCSV(os.Getenv("GATEWAY_ALLOWED_HOSTS")),
@@ -164,6 +177,9 @@ func main() {
 	if staticDir := resolveStaticDir(); staticDir != "" {
 		log.Printf("serving static UI from %s", staticDir)
 		mux.Handle("/", spaFileHandler(staticDir))
+	} else if handler, ok := embeddedSPAHandler(); ok {
+		log.Printf("serving embedded static UI")
+		mux.Handle("/", handler)
 	}
 	// Client CORS for /v1/* (admin CORS is handled in RegisterAdmin).
 	addr := host + ":" + port

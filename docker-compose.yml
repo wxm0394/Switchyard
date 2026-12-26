@@ -1,0 +1,20 @@
+# Switchyard — single binary in a thin Docker wrapper.
+# First run generates master.key + an admin password into the volume
+# and prints the password once:  docker compose logs switchyard
+# The port is published on 127.0.0.1 only; put a reverse proxy with
+# TLS in front if you deliberately expose it.
+services:
+  switchyard:
+    build: .
+    image: switchyard:local
+    container_name: switchyard
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3000:3000"
+    volumes:
+      - switchyard-data:/data
+    # environment:
+    #   GATEWAY_ADMIN_PASSWORD: "set-your-own-instead-of-the-generated-one"
+
+volumes:
+  switchyard-data:
