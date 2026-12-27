@@ -490,6 +490,9 @@ func (g *Gateway) ProbeBenchedCooldowns(ctx context.Context, now time.Time, forc
 	g.forecastMu.Lock()
 	g.lastCooldownProbes = results
 	g.forecastMu.Unlock()
+
+	// Evaluate pool observation (promotion and eviction) during cooldown probe pass
+	g.EvaluatePoolObservation(ctx, now, force)
 	return results
 }
 

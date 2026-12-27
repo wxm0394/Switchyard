@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/wxm0394/Switchyard/internal/scheduler"
 )
@@ -125,7 +126,18 @@ func TestLifecycleEvents_WebhookJSONLSecretScrubbingAndReplay(t *testing.T) {
 		t.Fatalf("expected 2 recorded events, got %d", listResp.Count)
 	}
 
-	// 4. Verify webhook received both events with Bearer auth
+	// 4. Verify webhook received both events with Bearer auth (wait for async delivery)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		count := len(received)
+		mu.Unlock()
+		if count >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
 	mu.Lock()
 	if len(received) != 2 || authHeader != "Bearer test-webhook-secret" {
 		t.Fatalf("webhook mismatch: count=%d auth=%q", len(received), authHeader)

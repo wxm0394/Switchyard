@@ -63,6 +63,9 @@ type Gateway struct {
 
 	lifecycleMu        sync.Mutex
 	lifecycleSink      *LifecycleEventSink
+
+	obsMu      sync.Mutex
+	lastObsRun time.Time
 }
 
 type rateWindow struct {
