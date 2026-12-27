@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/wxm0394/Switchyard/internal/scheduler"
+	"github.com/wxm0394/Switchyard/internal/store"
 )
 
 func TestApplyOfferAddsCreatesOnlyAddsIdempotent(t *testing.T) {
@@ -44,6 +45,58 @@ func TestApplyOfferAddsCreatesOnlyAddsIdempotent(t *testing.T) {
 	}
 	if rep2.Created != 0 {
 		t.Fatalf("second apply created %d", rep2.Created)
+	}
+}
+
+func TestApplyOfferAddsMountsPoolsOverridesAndIsIdempotent(t *testing.T) {
+	gw := newOffersPlanTestGateway(t)
+	if err := gw.Store.UpsertKey(scheduler.ProviderKey{
+		ID: "pkey-mistral", Name: "Mistral Key", ProviderType: "openai", EncryptedKey: "enc:x", KeyState: "healthy", BaseURL: "https://api.mistral.ai/v1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := gw.Store.UpsertAlias(store.Alias{ID: "fast-id", Alias: "fast", TargetModels: []string{"mistral/existing"}}); err != nil {
+		t.Fatal(err)
+	}
+	doc := OfferRegistryDocument{SchemaVersion: "0.1", Offers: []OfferRecord{{
+		OfferID: "o-pool", ProviderID: "mistral", ModelID: "codestral-latest", BaseURL: "https://api.mistral.ai/v1", APIFormat: "openai_compatible", LifecycleState: "active",
+		Verification: OfferVerification{Status: "verified"}, Switchyard: &OfferSwitchyardHint{RoutePrefix: "mistral", SuggestedAliases: []string{"fast", "created-pool", "pi"}},
+	}}}
+	rep, err := gw.ApplyOfferAdds(doc, OfferApplyRequest{SkipPreflight: true, MountPools: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// "pi" is a dedicated line and is filtered at plan time (explained in the
+	// plan reason), so it never reaches apply: 2 mounted, 0 skipped.
+	if len(rep.Results) != 1 || len(rep.Results[0].MountedPools) != 2 || len(rep.Results[0].SkippedPools) != 0 {
+		t.Fatalf("unexpected pool mount report: %+v", rep.Results)
+	}
+	fast, _ := gw.Store.GetAlias("fast")
+	created, _ := gw.Store.GetAlias("created-pool")
+	if fast == nil || created == nil || fast.TargetModels[len(fast.TargetModels)-1] != "mistral/codestral-latest" || created.TargetModels[0] != "mistral/codestral-latest" {
+		t.Fatalf("pools not mounted at tail: fast=%+v created=%+v", fast, created)
+	}
+	rep2, err := gw.ApplyOfferAdds(doc, OfferApplyRequest{SkipPreflight: true, MountPools: true, PoolOverrides: map[string][]string{"o-pool": {"fast"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep2.Results) != 1 || len(rep2.Results[0].MountedPools) != 0 || len(rep2.Results[0].SkippedPools) != 1 {
+		t.Fatalf("idempotent mount did not skip existing member: %+v", rep2.Results)
+	}
+	rep3, err := gw.ApplyOfferAdds(doc, OfferApplyRequest{SkipPreflight: true, MountPools: true, PoolOverrides: map[string][]string{"o-pool": {}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep3.Results) != 1 || len(rep3.Results[0].MountedPools) != 0 || len(rep3.Results[0].SkippedPools) != 1 {
+		t.Fatalf("empty override not reported: %+v", rep3.Results)
+	}
+	// An override that names a dedicated line must be refused at apply time.
+	rep4, err := gw.ApplyOfferAdds(doc, OfferApplyRequest{SkipPreflight: true, MountPools: true, PoolOverrides: map[string][]string{"o-pool": {"pi"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep4.Results) != 1 || len(rep4.Results[0].MountedPools) != 0 || len(rep4.Results[0].SkippedPools) != 1 {
+		t.Fatalf("dedicated override not refused: %+v", rep4.Results)
 	}
 }
 

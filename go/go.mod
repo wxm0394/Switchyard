@@ -4,6 +4,7 @@ go 1.26.0
 
 require (
 	github.com/wxm0394/Multi-Armed-Bandit v0.2.1
+	github.com/wxm0394/bridge-contracts v0.1.0
 	modernc.org/sqlite v1.61.0
 )
 

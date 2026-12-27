@@ -116,7 +116,19 @@ func containsModel(targets []string, modelID string) bool {
 	return false
 }
 
+// isOfferManagedRoute identifies deterministic route IDs created by offers apply.
+// Keeping the marker in the route ID preserves the existing SQLite schema and
+// also survives restarts and migrations: manual routes retain their prior
+// auto-enroll behavior, while offer routes always yield to explicit decisions.
+func isOfferManagedRoute(route scheduler.Route) bool {
+	return len(route.ID) > len("route-offer-") && route.ID[:len("route-offer-")] == "route-offer-"
+}
+
 func (g *Gateway) enrollRouteIntoAliases(route scheduler.Route, logSuffix string) []string {
+	if isOfferManagedRoute(route) {
+		log.Printf("[AUTO-ENROLL] skipped %s: offer-created route requires explicit pool decision", route.ModelID)
+		return nil
+	}
 	aliases, err := g.Store.ListAliases()
 	if err != nil {
 		log.Printf("[AUTO-ENROLL] failed: %v", err)

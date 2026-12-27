@@ -16,6 +16,7 @@ import (
 
 	"github.com/wxm0394/Switchyard/internal/redact"
 	"github.com/wxm0394/Switchyard/internal/scheduler"
+	"github.com/wxm0394/bridge-contracts"
 )
 
 const (
@@ -23,17 +24,8 @@ const (
 	lifecycleMaxBodyBytes = 64 * 1024 // 64 KiB cap for single lifecycle event POST
 )
 
-// OfferLifecycleEvent is the anonymous, secret-free feedback contract emitted by
-// Switchyard probes/failover and consumed by WoolRadar's Offer Registry
-// (`POST /api/lifecycle-events` / `applyLifecycleEvent`).
-type OfferLifecycleEvent struct {
-	ProviderID string `json:"provider_id"`
-	ModelID    string `json:"model_id"`
-	Event      string `json:"event"` // exhausted | provider_withdrawn | identity_mismatch | rate_limited | expired | recovered
-	ObservedAt string `json:"observed_at"`
-	HTTPStatus int    `json:"http_status,omitempty"`
-	Reason     string `json:"reason"`
-}
+// OfferLifecycleEvent is the generated anonymous, secret-free bridge contract.
+type OfferLifecycleEvent = contracts.LifecycleEvent
 
 type LifecycleDeliveryResult struct {
 	Recorded         bool                `json:"recorded"`

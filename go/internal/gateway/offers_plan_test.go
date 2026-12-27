@@ -316,6 +316,7 @@ func TestMatchLocalProviderKeyExactOnly(t *testing.T) {
 		{ID: "k4", Name: "openrouter-a", BaseURL: "https://openrouter.ai/api/v1"},
 		{ID: "k5", Name: "openrouter-b", BaseURL: "https://openrouter.ai/api/v1/"},
 	}
+
 	// Name substring must not bind.
 	if got := matchLocalProviderKey(OfferRecord{ProviderID: "aliyun_qwen", BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1"}, keys, nil); got != nil {
 		t.Fatalf("aliyun_qwen bound by name to %q", got.Name)
@@ -333,5 +334,56 @@ func TestMatchLocalProviderKeyExactOnly(t *testing.T) {
 	}
 	if got := matchLocalProviderKey(OfferRecord{ProviderID: "openrouter", BaseURL: "https://openrouter.ai/api/v1"}, keys, map[string]string{"openrouter": "k5"}); got == nil || got.ID != "k5" {
 		t.Fatalf("explicit binding not honored: %+v", got)
+	}
+}
+
+func TestOfferPoolSuggestions(t *testing.T) {
+	gw := newOffersPlanTestGateway(t)
+	if err := gw.Store.UpsertAlias(store.Alias{ID: "pool-fast", Alias: "fast", TargetModels: []string{"mistral/old"}}); err != nil {
+		t.Fatal(err)
+	}
+	offer := OfferRecord{
+		ProviderID: "mistral", ModelID: "codestral-latest", LifecycleState: "active",
+		Verification: OfferVerification{Status: "verified"},
+		Switchyard:   &OfferSwitchyardHint{RoutePrefix: "mistral", SuggestedAliases: []string{"fast", "new-pool", "pi"}},
+	}
+	aliases, err := gw.Store.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, skipped := offerPoolSuggestions(offer, aliases)
+	if len(got) != 2 || got[0].Alias != "fast" || !got[0].Exists || got[0].AlreadyMember {
+		t.Fatalf("unexpected suggestions: %+v", got)
+	}
+	if got[1].Exists || got[1].Position != "tail" || got[1].AlreadyMember {
+		t.Fatalf("unexpected missing-pool suggestion: %+v", got[1])
+	}
+	if !strings.Contains(got[0].Reason, "verification.status=verified") || !strings.Contains(got[0].Reason, "lifecycle_state=active") {
+		t.Fatalf("reason missing verification/lifecycle: %q", got[0].Reason)
+	}
+	if !strings.Contains(skipped, "pi") {
+		t.Fatalf("dedicated alias was not explained: %q", skipped)
+	}
+	empty, skipped := offerPoolSuggestions(OfferRecord{LifecycleState: "active"}, aliases)
+	if len(empty) != 0 || skipped != "" {
+		t.Fatalf("empty suggestions must remain empty: %+v %q", empty, skipped)
+	}
+}
+
+func TestParseOfferRegistryDocument_RejectsUnsupportedSchemaVersions(t *testing.T) {
+	valid := []byte(`{"schema_version":"0.1","generated_at":"2026-12-27T00:00:00Z","source":"test","count":0,"providers_count":0,"offers":[]}`)
+	if _, err := parseOfferRegistryDocument(valid, "test"); err != nil {
+		t.Fatalf("valid schema version rejected: %v", err)
+	}
+
+	for _, version := range []string{"1.0", "2.0", "0.2", ""} {
+		raw := []byte(`{"schema_version":"` + version + `","generated_at":"2026-12-27T00:00:00Z","source":"test","count":0,"providers_count":0,"offers":[]}`)
+		if _, err := parseOfferRegistryDocument(raw, "test"); err == nil {
+			t.Fatalf("schema version %q was accepted", version)
+		}
+	}
+	missing := []byte(`{"generated_at":"2026-12-27T00:00:00Z","source":"test","count":0,"providers_count":0,"offers":[]}`)
+	if _, err := parseOfferRegistryDocument(missing, "test"); err == nil {
+		t.Fatal("missing schema version was accepted")
 	}
 }
