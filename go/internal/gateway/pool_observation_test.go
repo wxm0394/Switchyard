@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -134,10 +135,10 @@ func TestPoolObservation_PromoteAndEvict(t *testing.T) {
 }
 
 func TestLifecycleWebhook_RetryAndMetrics(t *testing.T) {
-	attempts := 0
+	var attempts atomic.Int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		attempts++
-		if attempts <= 2 {
+		attempts.Add(1)
+		if attempts.Load() <= 2 {
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
@@ -169,13 +170,13 @@ func TestLifecycleWebhook_RetryAndMetrics(t *testing.T) {
 	// Wait for retries to complete and succeed on 3rd attempt
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
-		if sink.webhookSuccess == 1 {
+		if atomic.LoadUint64(&sink.webhookSuccess) == 1 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	if sink.webhookSuccess != 1 {
-		t.Fatalf("expected 1 webhook success, got %d (attempts=%d)", sink.webhookSuccess, attempts)
+	if atomic.LoadUint64(&sink.webhookSuccess) != 1 {
+		t.Fatalf("expected 1 webhook success, got %d (attempts=%d)", atomic.LoadUint64(&sink.webhookSuccess), attempts.Load())
 	}
 }
