@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wxm0394/Switchyard/internal/scheduler"
+	"github.com/wxm0394/Switchyard/internal/store"
 )
 
 const (
@@ -32,9 +33,11 @@ const (
 // WoolRadar. Set SkipPreflight=true only for offline/manual overrides.
 type OfferApplyRequest struct {
 	OfferPlanRequest
-	OfferIDs           []string `json:"offer_ids,omitempty"`
-	SkipPreflight      bool     `json:"skip_preflight,omitempty"`
-	PreflightTimeoutMs int      `json:"preflight_timeout_ms,omitempty"`
+	OfferIDs           []string            `json:"offer_ids,omitempty"`
+	SkipPreflight      bool                `json:"skip_preflight,omitempty"`
+	PreflightTimeoutMs int                 `json:"preflight_timeout_ms,omitempty"`
+	MountPools         bool                `json:"mount_pools,omitempty"`
+	PoolOverrides      map[string][]string `json:"pool_overrides,omitempty"`
 }
 
 type OfferPreflightResult struct {
@@ -45,15 +48,17 @@ type OfferPreflightResult struct {
 }
 
 type OfferApplyResult struct {
-	OfferID             string `json:"offer_id"`
-	ModelID             string `json:"model_id"`
-	RouteID             string `json:"route_id,omitempty"`
-	Status              string `json:"status"` // created | blocked_dead | skipped
-	Reason              string `json:"reason,omitempty"`
-	PreflightHTTPStatus int    `json:"preflight_http_status,omitempty"`
-	PreflightLatencyMs  int64  `json:"preflight_latency_ms,omitempty"`
-	LifecycleEmitted    bool   `json:"lifecycle_emitted,omitempty"`
-	LifecycleEvent      string `json:"lifecycle_event,omitempty"`
+	OfferID             string   `json:"offer_id"`
+	ModelID             string   `json:"model_id"`
+	RouteID             string   `json:"route_id,omitempty"`
+	Status              string   `json:"status"` // created | blocked_dead | skipped
+	Reason              string   `json:"reason,omitempty"`
+	PreflightHTTPStatus int      `json:"preflight_http_status,omitempty"`
+	PreflightLatencyMs  int64    `json:"preflight_latency_ms,omitempty"`
+	LifecycleEmitted    bool     `json:"lifecycle_emitted,omitempty"`
+	LifecycleEvent      string   `json:"lifecycle_event,omitempty"`
+	MountedPools        []string `json:"mounted_pools,omitempty"`
+	SkippedPools        []string `json:"skipped_pools,omitempty"`
 }
 
 type OfferApplyReport struct {
@@ -213,6 +218,58 @@ func (g *Gateway) resolveOfferKeySecret(providerKeyID string) (string, error) {
 	return "", fmt.Errorf("provider key %q not found", providerKeyID)
 }
 
+func offerPoolAliases(act OfferPlanAction, req OfferApplyRequest) ([]string, bool) {
+	if !req.MountPools {
+		return nil, false
+	}
+	if overrides, ok := req.PoolOverrides[act.OfferID]; ok {
+		return append([]string(nil), overrides...), true
+	}
+	aliases := make([]string, 0, len(act.PoolSuggestions))
+	for _, suggestion := range act.PoolSuggestions {
+		aliases = append(aliases, suggestion.Alias)
+	}
+	return aliases, true
+}
+
+func mountOfferPools(st store.Store, modelID string, aliases []string) (mounted, skipped []string) {
+	for _, raw := range aliases {
+		aliasName := strings.TrimSpace(raw)
+		if aliasName == "" {
+			continue
+		}
+		if isDedicatedOfferAlias(aliasName) {
+			skipped = append(skipped, fmt.Sprintf("%s: dedicated line; offer routes are never mounted", aliasName))
+			continue
+		}
+		alias, err := st.GetAlias(aliasName)
+		if err != nil {
+			skipped = append(skipped, fmt.Sprintf("%s: lookup failed: %v", aliasName, err))
+			continue
+		}
+		if alias == nil {
+			sum := sha256.Sum256([]byte("offer-pool|" + strings.ToLower(aliasName)))
+			alias = &store.Alias{
+				ID:          "alias-offer-" + hex.EncodeToString(sum[:8]),
+				Alias:       aliasName,
+				Description: "Pool created by offers apply; explicit offer suggestions",
+				Mode:        "single",
+			}
+		}
+		if containsModel(alias.TargetModels, modelID) {
+			skipped = append(skipped, fmt.Sprintf("%s: already contains %s", aliasName, modelID))
+			continue
+		}
+		alias.TargetModels = append(alias.TargetModels, modelID)
+		if err := st.UpsertAlias(*alias); err != nil {
+			skipped = append(skipped, fmt.Sprintf("%s: persist failed: %v", aliasName, err))
+			continue
+		}
+		mounted = append(mounted, fmt.Sprintf("%s: appended %s at tail", aliasName, modelID))
+	}
+	return mounted, skipped
+}
+
 // ApplyOfferAdds recomputes the plan and creates routes for add actions using
 // a background context. Prefer ApplyOfferAddsWithContext from HTTP handlers.
 func (g *Gateway) ApplyOfferAdds(doc OfferRegistryDocument, req OfferApplyRequest) (*OfferApplyReport, error) {
@@ -224,9 +281,21 @@ func (g *Gateway) ApplyOfferAdds(doc OfferRegistryDocument, req OfferApplyReques
 // while emitting lifecycle events back to WoolRadar, and persists only verified
 // routes. Alias membership remains a manual decision.
 func (g *Gateway) ApplyOfferAddsWithContext(ctx context.Context, doc OfferRegistryDocument, req OfferApplyRequest) (*OfferApplyReport, error) {
-	plan, err := g.PlanOfferImport(doc, req.OfferPlanRequest)
+	planReq := req.OfferPlanRequest
+	if req.MountPools {
+		planReq.IncludeNoop = true
+	}
+	plan, err := g.PlanOfferImport(doc, planReq)
 	if err != nil {
 		return nil, err
+	}
+	routes, err := g.Store.ListRoutes()
+	if err != nil {
+		return nil, fmt.Errorf("list routes for pool mounting: %w", err)
+	}
+	routeByID := make(map[string]scheduler.Route, len(routes))
+	for _, route := range routes {
+		routeByID[route.ID] = route
 	}
 	want := map[string]bool{}
 	for _, id := range req.OfferIDs {
@@ -236,9 +305,9 @@ func (g *Gateway) ApplyOfferAddsWithContext(ctx context.Context, doc OfferRegist
 	}
 	preflightEnabled := !req.SkipPreflight
 	timeout := clampPreflightTimeout(req.PreflightTimeoutMs)
-	note := "preflight pin-probe enabled: only live routes created (not added to any alias); dead candidates blocked and reported via lifecycle events"
+	note := "preflight pin-probe enabled: only live routes created; pool mounting remains disabled unless mount_pools=true"
 	if !preflightEnabled {
-		note = "preflight skipped: routes created enabled, not added to any alias; pin-test before mounting"
+		note = "preflight skipped: routes created enabled; pool mounting is explicit and should follow a pin-test"
 	}
 	report := &OfferApplyReport{
 		AppliedAt: time.Now().UTC().Format(time.RFC3339),
@@ -246,10 +315,30 @@ func (g *Gateway) ApplyOfferAddsWithContext(ctx context.Context, doc OfferRegist
 		Note:      note,
 	}
 	for _, act := range plan.Actions {
-		if act.Action != "add" || act.ProposedRoute == nil {
+		if act.Action != "add" && !(req.MountPools && act.Action == "noop" && act.ExistingRouteID != "") {
 			continue
 		}
 		if len(want) > 0 && !want[act.OfferID] {
+			continue
+		}
+		if act.Action == "noop" {
+			existing := routeByID[act.ExistingRouteID]
+			res := OfferApplyResult{
+				OfferID: act.OfferID,
+				ModelID: existing.ModelID,
+				RouteID: act.ExistingRouteID,
+				Status:  "skipped",
+				Reason:  "route already exists; evaluated explicit pool decision",
+			}
+			if aliases, enabled := offerPoolAliases(act, req); enabled {
+				if len(aliases) == 0 {
+					res.SkippedPools = []string{"explicit pool decision: no pools selected"}
+				} else {
+					res.MountedPools, res.SkippedPools = mountOfferPools(g.Store, res.ModelID, aliases)
+				}
+			}
+			report.Skipped++
+			report.Results = append(report.Results, res)
 			continue
 		}
 		d := act.ProposedRoute
@@ -319,6 +408,13 @@ func (g *Gateway) ApplyOfferAddsWithContext(ctx context.Context, doc OfferRegist
 		} else {
 			res.Status = "created"
 			report.Created++
+			if aliases, enabled := offerPoolAliases(act, req); enabled {
+				if len(aliases) == 0 {
+					res.SkippedPools = []string{"explicit pool decision: no pools selected"}
+				} else {
+					res.MountedPools, res.SkippedPools = mountOfferPools(g.Store, route.ModelID, aliases)
+				}
+			}
 		}
 		report.Results = append(report.Results, res)
 	}

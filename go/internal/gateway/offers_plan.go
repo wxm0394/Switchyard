@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wxm0394/Switchyard/internal/scheduler"
+	"github.com/wxm0394/Switchyard/internal/store"
 	"github.com/wxm0394/bridge-contracts"
 )
 
@@ -57,27 +58,36 @@ type OfferRouteDraft struct {
 	SuggestedAliases  []string `json:"suggested_aliases,omitempty"`
 }
 
+type OfferPoolSuggestion struct {
+	Alias         string `json:"alias"`
+	Exists        bool   `json:"exists"`
+	Position      string `json:"position"`
+	Reason        string `json:"reason"`
+	AlreadyMember bool   `json:"already_member"`
+}
+
 type OfferPlanAction struct {
-	Action            string           `json:"action"` // add | update | retire | skip_no_key | noop
-	OfferID           string           `json:"offer_id"`
-	ProviderID        string           `json:"provider_id"`
-	ProviderName      string           `json:"provider_name"`
-	ModelID           string           `json:"model_id"`
-	BaseURL           string           `json:"base_url"`
-	APIFormat         string           `json:"api_format"`
-	LifecycleState    string           `json:"lifecycle_state"`
-	TermsRisk         string           `json:"terms_risk"`
-	ClaimURL          string           `json:"claim_url,omitempty"`
-	KeyEnvHint        string           `json:"key_env_hint,omitempty"`
-	ProviderKeyID     string           `json:"provider_key_id,omitempty"`
-	ProviderKeyName   string           `json:"provider_key_name,omitempty"`
-	KeyState          string           `json:"key_state,omitempty"`
-	KeyMask           string           `json:"key_mask,omitempty"`
-	ExistingRouteID   string           `json:"existing_route_id,omitempty"`
-	ExistingRouteName string           `json:"existing_route_name,omitempty"`
-	ProposedRoute     *OfferRouteDraft `json:"proposed_route,omitempty"`
-	Changes           []string         `json:"changes,omitempty"`
-	Reason            string           `json:"reason"`
+	Action            string                `json:"action"` // add | update | retire | skip_no_key | noop
+	OfferID           string                `json:"offer_id"`
+	ProviderID        string                `json:"provider_id"`
+	ProviderName      string                `json:"provider_name"`
+	ModelID           string                `json:"model_id"`
+	BaseURL           string                `json:"base_url"`
+	APIFormat         string                `json:"api_format"`
+	LifecycleState    string                `json:"lifecycle_state"`
+	TermsRisk         string                `json:"terms_risk"`
+	ClaimURL          string                `json:"claim_url,omitempty"`
+	KeyEnvHint        string                `json:"key_env_hint,omitempty"`
+	ProviderKeyID     string                `json:"provider_key_id,omitempty"`
+	ProviderKeyName   string                `json:"provider_key_name,omitempty"`
+	KeyState          string                `json:"key_state,omitempty"`
+	KeyMask           string                `json:"key_mask,omitempty"`
+	ExistingRouteID   string                `json:"existing_route_id,omitempty"`
+	ExistingRouteName string                `json:"existing_route_name,omitempty"`
+	ProposedRoute     *OfferRouteDraft      `json:"proposed_route,omitempty"`
+	PoolSuggestions   []OfferPoolSuggestion `json:"pool_suggestions"`
+	Changes           []string              `json:"changes,omitempty"`
+	Reason            string                `json:"reason"`
 }
 
 type OfferPlanSummary struct {
@@ -220,6 +230,55 @@ func matchExistingRoute(
 	return nil
 }
 
+func isDedicatedOfferAlias(alias string) bool {
+	alias = strings.ToLower(strings.TrimSpace(alias))
+	switch alias {
+	case "pi", "lnr", "kaggle-gpu", "ceo", "lowend", "midend", "云算力":
+		return true
+	default:
+		return false
+	}
+}
+
+func offerPoolSuggestions(offer OfferRecord, aliases []store.Alias) ([]OfferPoolSuggestion, string) {
+	if offer.Switchyard == nil || len(offer.Switchyard.SuggestedAliases) == 0 {
+		return []OfferPoolSuggestion{}, ""
+	}
+	byName := make(map[string]store.Alias, len(aliases))
+	for _, a := range aliases {
+		byName[strings.ToLower(strings.TrimSpace(a.Alias))] = a
+	}
+	modelID := offerRoutePrefix(offer) + "/" + offer.ModelID
+	status := strings.TrimSpace(offer.Verification.Status)
+	lifecycle := strings.TrimSpace(offer.LifecycleState)
+	suggestions := make([]OfferPoolSuggestion, 0, len(offer.Switchyard.SuggestedAliases))
+	skipped := make([]string, 0)
+	for _, raw := range offer.Switchyard.SuggestedAliases {
+		aliasName := strings.TrimSpace(raw)
+		if aliasName == "" {
+			continue
+		}
+		if isDedicatedOfferAlias(aliasName) {
+			skipped = append(skipped, fmt.Sprintf("%s (dedicated line; not a pool mount)", aliasName))
+			continue
+		}
+		a, exists := byName[strings.ToLower(aliasName)]
+		member := exists && containsModel(a.TargetModels, modelID)
+		reason := fmt.Sprintf("offer verification.status=%s, lifecycle_state=%s; append at tail", status, lifecycle)
+		if exists {
+			if member {
+				reason += "; already a member"
+			} else {
+				reason += "; existing pool"
+			}
+		} else {
+			reason += "; pool will be created only after apply confirmation"
+		}
+		suggestions = append(suggestions, OfferPoolSuggestion{Alias: aliasName, Exists: exists, Position: "tail", Reason: reason, AlreadyMember: member})
+	}
+	return suggestions, strings.Join(skipped, ", ")
+}
+
 // PlanOfferImport computes a pure, read-only dry-run route diff from an OfferRegistryDocument
 // against the gateway's live ProviderKeys and Routes. No store mutations are performed.
 func (g *Gateway) PlanOfferImport(doc OfferRegistryDocument, req OfferPlanRequest) (*OfferImportPlan, error) {
@@ -234,6 +293,10 @@ func (g *Gateway) PlanOfferImport(doc OfferRegistryDocument, req OfferPlanReques
 	routes, err := g.Store.ListRoutes()
 	if err != nil {
 		return nil, fmt.Errorf("list routes: %w", err)
+	}
+	aliases, err := g.Store.ListAliases()
+	if err != nil {
+		return nil, fmt.Errorf("list aliases: %w", err)
 	}
 
 	providerFilter := map[string]bool{}
@@ -283,6 +346,7 @@ func (g *Gateway) PlanOfferImport(doc OfferRegistryDocument, req OfferPlanReques
 			act.ExistingRouteID = existingRoute.ID
 			act.ExistingRouteName = existingRoute.Name
 		}
+		act.PoolSuggestions, _ = offerPoolSuggestions(offer, aliases)
 
 		// Case 1: Offer is dead / withdrawn / exhausted / expired
 		if isOfferTerminalLifecycle(offer.LifecycleState) {
@@ -293,6 +357,9 @@ func (g *Gateway) PlanOfferImport(doc OfferRegistryDocument, req OfferPlanReques
 					reason += ": " + strings.TrimSpace(offer.LifecycleReason)
 				}
 				act.Reason = reason
+				if _, skipped := offerPoolSuggestions(offer, aliases); skipped != "" {
+					act.Reason += "; skipped dedicated aliases: " + skipped
+				}
 				summary.Retire++
 				actions = append(actions, act)
 			} else {
@@ -313,6 +380,9 @@ func (g *Gateway) PlanOfferImport(doc OfferRegistryDocument, req OfferPlanReques
 				act.Reason = fmt.Sprintf("no local provider key matched for %s; claim key locally before onboarding", offer.ProviderID)
 			} else {
 				act.Reason = fmt.Sprintf("matched local key %q is unconfigured", matchedKey.Name)
+			}
+			if _, skipped := offerPoolSuggestions(offer, aliases); skipped != "" {
+				act.Reason += "; skipped dedicated aliases: " + skipped
 			}
 			summary.SkipNoKey++
 			if includeSkipNoKey {
@@ -360,6 +430,9 @@ func (g *Gateway) PlanOfferImport(doc OfferRegistryDocument, req OfferPlanReques
 				act.ProposedRoute = draft
 				act.Changes = diffs
 				act.Reason = "route config drifted from offer registry: " + strings.Join(diffs, "; ")
+				if _, skipped := offerPoolSuggestions(offer, aliases); skipped != "" {
+					act.Reason += "; skipped dedicated aliases: " + skipped
+				}
 				summary.Update++
 				actions = append(actions, act)
 			} else {
@@ -377,6 +450,9 @@ func (g *Gateway) PlanOfferImport(doc OfferRegistryDocument, req OfferPlanReques
 		act.Action = "add"
 		act.ProposedRoute = draft
 		act.Reason = fmt.Sprintf("new active offer for bound key %q (%s)", matchedKey.Name, offer.Quota.Summary)
+		if _, skipped := offerPoolSuggestions(offer, aliases); skipped != "" {
+			act.Reason += "; skipped dedicated aliases: " + skipped
+		}
 		summary.Add++
 		actions = append(actions, act)
 	}

@@ -48,6 +48,20 @@ func TestAutoEnrollRouteAppendsLastSkipsVision(t *testing.T) {
 	}
 }
 
+func TestOfferCreatedRouteYieldsToExplicitPoolDecision(t *testing.T) {
+	g := setupAutoEnroll(t)
+	route := scheduler.Route{ID: "route-offer-12345678", ModelID: "offer/model", SupportsVision: true}
+	if enrolled := g.AutoEnrollRoute(route); len(enrolled) != 0 {
+		t.Fatalf("offer-created route must not auto-enroll, got %v", enrolled)
+	}
+	if got := aliasTargets(g, "coder"); len(got) != 1 || got[0] != "model-a" {
+		t.Fatalf("coder changed for offer-created route: %v", got)
+	}
+	if got := aliasTargets(g, "fast"); len(got) != 1 || got[0] != "model-a" {
+		t.Fatalf("fast changed for offer-created route: %v", got)
+	}
+}
+
 func TestAutoEnrollRouteVisionRoute(t *testing.T) {
 	g := setupAutoEnroll(t)
 	route := scheduler.Route{ID: "r2", ModelID: "model-vis", SupportsVision: true}

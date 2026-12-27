@@ -337,6 +337,39 @@ func TestMatchLocalProviderKeyExactOnly(t *testing.T) {
 	}
 }
 
+func TestOfferPoolSuggestions(t *testing.T) {
+	gw := newOffersPlanTestGateway(t)
+	if err := gw.Store.UpsertAlias(store.Alias{ID: "pool-fast", Alias: "fast", TargetModels: []string{"mistral/old"}}); err != nil {
+		t.Fatal(err)
+	}
+	offer := OfferRecord{
+		ProviderID: "mistral", ModelID: "codestral-latest", LifecycleState: "active",
+		Verification: OfferVerification{Status: "verified"},
+		Switchyard:   &OfferSwitchyardHint{RoutePrefix: "mistral", SuggestedAliases: []string{"fast", "new-pool", "pi"}},
+	}
+	aliases, err := gw.Store.ListAliases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, skipped := offerPoolSuggestions(offer, aliases)
+	if len(got) != 2 || got[0].Alias != "fast" || !got[0].Exists || got[0].AlreadyMember {
+		t.Fatalf("unexpected suggestions: %+v", got)
+	}
+	if got[1].Exists || got[1].Position != "tail" || got[1].AlreadyMember {
+		t.Fatalf("unexpected missing-pool suggestion: %+v", got[1])
+	}
+	if !strings.Contains(got[0].Reason, "verification.status=verified") || !strings.Contains(got[0].Reason, "lifecycle_state=active") {
+		t.Fatalf("reason missing verification/lifecycle: %q", got[0].Reason)
+	}
+	if !strings.Contains(skipped, "pi") {
+		t.Fatalf("dedicated alias was not explained: %q", skipped)
+	}
+	empty, skipped := offerPoolSuggestions(OfferRecord{LifecycleState: "active"}, aliases)
+	if len(empty) != 0 || skipped != "" {
+		t.Fatalf("empty suggestions must remain empty: %+v %q", empty, skipped)
+	}
+}
+
 func TestParseOfferRegistryDocument_RejectsUnsupportedSchemaVersions(t *testing.T) {
 	valid := []byte(`{"schema_version":"0.1","generated_at":"2026-12-27T00:00:00Z","source":"test","count":0,"providers_count":0,"offers":[]}`)
 	if _, err := parseOfferRegistryDocument(valid, "test"); err != nil {
