@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wxm0394/Switchyard/internal/redact"
@@ -20,8 +22,9 @@ import (
 )
 
 const (
-	lifecycleMaxRingSize  = 200
-	lifecycleMaxBodyBytes = 64 * 1024 // 64 KiB cap for single lifecycle event POST
+	lifecycleMaxRingSize         = 200
+	lifecycleMaxWebhookQueueSize = 250
+	lifecycleMaxBodyBytes        = 64 * 1024 // 64 KiB cap for single lifecycle event POST
 )
 
 // OfferLifecycleEvent is the generated anonymous, secret-free bridge contract.
@@ -38,22 +41,116 @@ type LifecycleDeliveryResult struct {
 }
 
 type LifecycleEventSink struct {
-	mu           sync.Mutex
-	events       []OfferLifecycleEvent
-	lastEmitted  map[string]time.Time
-	jsonlPath    string
-	webhookURL   string
-	webhookToken string
-	httpClient   *http.Client
+	mu             sync.Mutex
+	events         []OfferLifecycleEvent
+	lastEmitted    map[string]time.Time
+	jsonlPath      string
+	webhookURL     string
+	webhookToken   string
+	httpClient     *http.Client
+	webhookQueue   chan OfferLifecycleEvent
+	backoffDelays  []time.Duration
+	webhookSuccess uint64
+	webhookFailure uint64
+	webhookDropped uint64
+	workerOnce     sync.Once
+	workerCancel   context.CancelFunc
 }
 
 func newLifecycleEventSink() *LifecycleEventSink {
-	return &LifecycleEventSink{
-		events:       make([]OfferLifecycleEvent, 0, 32),
-		jsonlPath:    strings.TrimSpace(os.Getenv("SWITCHYARD_LIFECYCLE_EVENTS_PATH")),
-		webhookURL:   strings.TrimSpace(os.Getenv("SWITCHYARD_WOOLRADAR_WEBHOOK_URL")),
-		webhookToken: strings.TrimSpace(os.Getenv("SWITCHYARD_WOOLRADAR_WEBHOOK_TOKEN")),
-		httpClient:   &http.Client{Timeout: 8 * time.Second},
+	sink := &LifecycleEventSink{
+		events:        make([]OfferLifecycleEvent, 0, 32),
+		jsonlPath:     strings.TrimSpace(os.Getenv("SWITCHYARD_LIFECYCLE_EVENTS_PATH")),
+		webhookURL:    strings.TrimSpace(os.Getenv("SWITCHYARD_WOOLRADAR_WEBHOOK_URL")),
+		webhookToken:  strings.TrimSpace(os.Getenv("SWITCHYARD_WOOLRADAR_WEBHOOK_TOKEN")),
+		httpClient:    &http.Client{Timeout: 8 * time.Second},
+		webhookQueue:  make(chan OfferLifecycleEvent, lifecycleMaxWebhookQueueSize),
+		backoffDelays: []time.Duration{1 * time.Second, 4 * time.Second, 16 * time.Second},
+	}
+	if sink.webhookURL != "" {
+		sink.ensureWebhookWorker()
+	}
+	return sink
+}
+
+func (sink *LifecycleEventSink) ensureWebhookWorker() {
+	sink.workerOnce.Do(func() {
+		if sink.webhookQueue == nil {
+			sink.webhookQueue = make(chan OfferLifecycleEvent, lifecycleMaxWebhookQueueSize)
+		}
+		if sink.httpClient == nil {
+			sink.httpClient = &http.Client{Timeout: 8 * time.Second}
+		}
+		if len(sink.backoffDelays) == 0 {
+			sink.backoffDelays = []time.Duration{1 * time.Second, 4 * time.Second, 16 * time.Second}
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		sink.workerCancel = cancel
+		go sink.runWebhookWorker(ctx)
+	})
+}
+
+func (sink *LifecycleEventSink) runWebhookWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-sink.webhookQueue:
+			if !ok {
+				return
+			}
+			sink.deliverWebhookEventWithRetry(ctx, ev)
+		}
+	}
+}
+
+func (sink *LifecycleEventSink) deliverWebhookEventWithRetry(ctx context.Context, ev OfferLifecycleEvent) {
+	sink.mu.Lock()
+	targetURL := sink.webhookURL
+	token := sink.webhookToken
+	client := sink.httpClient
+	delays := make([]time.Duration, len(sink.backoffDelays))
+	copy(delays, sink.backoffDelays)
+	sink.mu.Unlock()
+
+	if targetURL == "" {
+		return
+	}
+
+	maxAttempts := len(delays) + 1
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			backoff := delays[attempt-1]
+			select {
+			case <-ctx.Done():
+				atomic.AddUint64(&sink.webhookFailure, 1)
+				return
+			case <-time.After(backoff):
+			}
+		}
+
+		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		status, err := postLifecycleWebhook(reqCtx, client, targetURL, token, ev)
+		cancel()
+
+		if err == nil && status >= 200 && status < 300 {
+			atomic.AddUint64(&sink.webhookSuccess, 1)
+			return
+		}
+
+		// 4xx status (client error): DO NOT RETRY!
+		if status >= 400 && status < 500 {
+			atomic.AddUint64(&sink.webhookFailure, 1)
+			log.Printf("[lifecycle-webhook] non-retryable HTTP %d for %s/%s: %v", status, ev.ProviderID, ev.ModelID, err)
+			return
+		}
+
+		// 5xx status or network error (status == 0 or status >= 500):
+		if attempt == maxAttempts-1 {
+			atomic.AddUint64(&sink.webhookFailure, 1)
+			log.Printf("[lifecycle-webhook] exhausted retries for %s/%s (last status %d): %v", ev.ProviderID, ev.ModelID, status, err)
+			return
+		}
 	}
 }
 
@@ -197,8 +294,6 @@ func (g *Gateway) EmitLifecycleEvent(ctx context.Context, ev OfferLifecycleEvent
 	}
 	jsonlPath := sink.jsonlPath
 	webhookURL := sink.webhookURL
-	webhookToken := sink.webhookToken
-	httpClient := sink.httpClient
 	sink.mu.Unlock()
 
 	res := LifecycleDeliveryResult{
@@ -213,13 +308,20 @@ func (g *Gateway) EmitLifecycleEvent(ctx context.Context, ev OfferLifecycleEvent
 	}
 
 	if webhookURL != "" {
+		sink.ensureWebhookWorker()
 		res.WebhookAttempted = true
-		status, err := postLifecycleWebhook(ctx, httpClient, webhookURL, webhookToken, ev)
-		res.WebhookStatus = status
-		if err != nil {
-			res.WebhookError = err.Error()
-		} else {
-			res.WebhookDelivered = true
+		sink.mu.Lock()
+		q := sink.webhookQueue
+		sink.mu.Unlock()
+		if q != nil {
+			select {
+			case q <- ev:
+				res.WebhookDelivered = true
+			default:
+				atomic.AddUint64(&sink.webhookDropped, 1)
+				log.Printf("[lifecycle-webhook] queue full (capacity %d), dropped event for %s/%s", lifecycleMaxWebhookQueueSize, ev.ProviderID, ev.ModelID)
+				res.WebhookError = "queue full, event dropped"
+			}
 		}
 	}
 
@@ -328,11 +430,17 @@ func (g *Gateway) handleLifecycleEvents(w http.ResponseWriter, r *http.Request) 
 		copy(copied, sink.events)
 		webhookConfigured := sink.webhookURL != ""
 		jsonlConfigured := sink.jsonlPath != ""
+		successCount := atomic.LoadUint64(&sink.webhookSuccess)
+		failureCount := atomic.LoadUint64(&sink.webhookFailure)
+		droppedCount := atomic.LoadUint64(&sink.webhookDropped)
 		sink.mu.Unlock()
 		writeJSON(w, http.StatusOK, map[string]interface{}{
 			"count":                 len(copied),
 			"webhook_configured":    webhookConfigured,
 			"jsonl_path_configured": jsonlConfigured,
+			"webhook_success_count": successCount,
+			"webhook_failure_count": failureCount,
+			"webhook_dropped_count": droppedCount,
 			"events":                copied,
 		})
 	case http.MethodPost:
