@@ -16,6 +16,9 @@ COPY go/go.mod go/go.sum ./
 RUN go mod download
 
 COPY go/ ./
+# Embed the admin panel into the binary (single-file product);
+# the committed placeholder index.html is replaced by the real build.
+COPY --from=frontend /app/dist ./cmd/switchyard/dist/
 RUN CGO_ENABLED=0 go build -trimpath -ldflags "-s -w" -o /out/switchyard ./cmd/switchyard
 
 FROM alpine:3.21
@@ -23,19 +26,20 @@ FROM alpine:3.21
 RUN apk add --no-cache ca-certificates wget \
     && addgroup -g 65532 -S nonroot \
     && adduser -u 65532 -S -G nonroot -h /data nonroot \
-    && mkdir -p /data /srv/switchyard/dist \
-    && chown -R 65532:65532 /data /srv/switchyard
+    && mkdir -p /data \
+    && chown -R 65532:65532 /data
 
 COPY --from=backend /out/switchyard /usr/local/bin/switchyard
-COPY --from=frontend /app/dist /srv/switchyard/dist
 
 USER nonroot
 
+# Thin wrapper around the same single binary: first run generates
+# master.key + admin password into the /data volume and prints the
+# password once (docker logs). Host is 0.0.0.0 only inside the
+# container; publish the port on 127.0.0.1 (see docker-compose.yml).
 ENV SWITCHYARD_HOST=0.0.0.0 \
     SWITCHYARD_PORT=3000 \
-    SWITCHYARD_DB_PATH=/data/switchyard.db \
-    SWITCHYARD_STATIC_DIR=/srv/switchyard/dist \
-    GATEWAY_MASTER_KEY_FILE=/data/master.key \
+    SWITCHYARD_DATA_DIR=/data \
     NODE_ENV=production
 
 VOLUME /data

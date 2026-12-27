@@ -15,3 +15,8 @@
 *.key
 *.pem
 *.token
+
+# Embedded panel: release builds copy Vite output here; only the
+# placeholder index.html is committed.
+go/cmd/switchyard/dist/*
+!go/cmd/switchyard/dist/index.html
