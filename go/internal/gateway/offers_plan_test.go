@@ -316,6 +316,7 @@ func TestMatchLocalProviderKeyExactOnly(t *testing.T) {
 		{ID: "k4", Name: "openrouter-a", BaseURL: "https://openrouter.ai/api/v1"},
 		{ID: "k5", Name: "openrouter-b", BaseURL: "https://openrouter.ai/api/v1/"},
 	}
+
 	// Name substring must not bind.
 	if got := matchLocalProviderKey(OfferRecord{ProviderID: "aliyun_qwen", BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1"}, keys, nil); got != nil {
 		t.Fatalf("aliyun_qwen bound by name to %q", got.Name)
@@ -333,5 +334,23 @@ func TestMatchLocalProviderKeyExactOnly(t *testing.T) {
 	}
 	if got := matchLocalProviderKey(OfferRecord{ProviderID: "openrouter", BaseURL: "https://openrouter.ai/api/v1"}, keys, map[string]string{"openrouter": "k5"}); got == nil || got.ID != "k5" {
 		t.Fatalf("explicit binding not honored: %+v", got)
+	}
+}
+
+func TestParseOfferRegistryDocument_RejectsUnsupportedSchemaVersions(t *testing.T) {
+	valid := []byte(`{"schema_version":"0.1","generated_at":"2026-12-27T00:00:00Z","source":"test","count":0,"providers_count":0,"offers":[]}`)
+	if _, err := parseOfferRegistryDocument(valid, "test"); err != nil {
+		t.Fatalf("valid schema version rejected: %v", err)
+	}
+
+	for _, version := range []string{"1.0", "2.0", "0.2", ""} {
+		raw := []byte(`{"schema_version":"` + version + `","generated_at":"2026-12-27T00:00:00Z","source":"test","count":0,"providers_count":0,"offers":[]}`)
+		if _, err := parseOfferRegistryDocument(raw, "test"); err == nil {
+			t.Fatalf("schema version %q was accepted", version)
+		}
+	}
+	missing := []byte(`{"generated_at":"2026-12-27T00:00:00Z","source":"test","count":0,"providers_count":0,"offers":[]}`)
+	if _, err := parseOfferRegistryDocument(missing, "test"); err == nil {
+		t.Fatal("missing schema version was accepted")
 	}
 }

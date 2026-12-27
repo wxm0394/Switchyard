@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/wxm0394/Switchyard/internal/scheduler"
+	"github.com/wxm0394/bridge-contracts"
 )
 
 const (
@@ -20,71 +21,14 @@ const (
 	offersPlanMaxBodyBytes   = 4 * 1024 * 1024 // 4 MiB hard cap for offers.json payloads
 )
 
-// OfferRegistryDocument mirrors WoolRadar's Offer Registry schema v0.1
-// (`docs/offers.schema.v0.json`). It never contains user API keys.
-type OfferRegistryDocument struct {
-	SchemaVersion  string        `json:"schema_version"`
-	GeneratedAt    string        `json:"generated_at"`
-	Source         string        `json:"source"`
-	Count          int           `json:"count"`
-	ProvidersCount int           `json:"providers_count"`
-	Offers         []OfferRecord `json:"offers"`
-}
-
-type OfferRecord struct {
-	OfferID            string               `json:"offer_id"`
-	ProviderID         string               `json:"provider_id"`
-	ProviderName       string               `json:"provider_name"`
-	ModelID            string               `json:"model_id"`
-	BaseURL            string               `json:"base_url"`
-	APIFormat          string               `json:"api_format"`
-	Quota              OfferQuota           `json:"quota"`
-	Eligibility        OfferEligibility     `json:"eligibility"`
-	TermsRisk          string               `json:"terms_risk"`
-	TermsNotes         string               `json:"terms_notes,omitempty"`
-	Verification       OfferVerification    `json:"verification"`
-	LifecycleState     string               `json:"lifecycle_state"`
-	LifecycleReason    string               `json:"lifecycle_reason,omitempty"`
-	LifecycleUpdatedAt string               `json:"lifecycle_updated_at,omitempty"`
-	ClaimURL           string               `json:"claim_url"`
-	SourceWoolIDs      []string             `json:"source_wool_ids,omitempty"`
-	Switchyard         *OfferSwitchyardHint `json:"switchyard,omitempty"`
-}
-
-type OfferQuota struct {
-	Amount     *float64 `json:"amount"`
-	Unit       string   `json:"unit"`
-	ResetCycle string   `json:"reset_cycle"`
-	ExpiresAt  *string  `json:"expires_at"`
-	RPM        *int     `json:"rpm,omitempty"`
-	RPD        *int     `json:"rpd,omitempty"`
-	TPD        *int     `json:"tpd,omitempty"`
-	Summary    string   `json:"summary"`
-}
-
-type OfferEligibility struct {
-	RequiresRealName   bool     `json:"requires_real_name"`
-	RequiresCreditCard bool     `json:"requires_credit_card"`
-	RequiresPhone      bool     `json:"requires_phone"`
-	NewUserOnly        bool     `json:"new_user_only"`
-	Regions            []string `json:"regions,omitempty"`
-	Summary            string   `json:"summary"`
-}
-
-type OfferVerification struct {
-	Status          string `json:"status"`
-	EvidenceURL     string `json:"evidence_url"`
-	CheckedAt       string `json:"checked_at"`
-	ProbeHTTPStatus *int   `json:"probe_http_status,omitempty"`
-	Note            string `json:"note,omitempty"`
-}
-
-type OfferSwitchyardHint struct {
-	ProviderType     string   `json:"provider_type"`
-	RoutePrefix      string   `json:"route_prefix"`
-	SuggestedAliases []string `json:"suggested_aliases,omitempty"`
-	KeyEnvHint       string   `json:"key_env_hint,omitempty"`
-}
+// Offer Registry wire types are generated in bridge-contracts. These aliases
+// keep the gateway's existing internal call sites on the generated boundary.
+type OfferRegistryDocument = contracts.OfferRegistryDocument
+type OfferRecord = contracts.OfferRecord
+type OfferQuota = contracts.OfferQuota
+type OfferEligibility = contracts.OfferEligibility
+type OfferVerification = contracts.OfferVerification
+type OfferSwitchyardHint = contracts.SwitchyardHint
 
 // OfferPlanRequest configures a dry-run route plan against an Offer Registry document.
 type OfferPlanRequest struct {
@@ -279,8 +223,8 @@ func matchExistingRoute(
 // PlanOfferImport computes a pure, read-only dry-run route diff from an OfferRegistryDocument
 // against the gateway's live ProviderKeys and Routes. No store mutations are performed.
 func (g *Gateway) PlanOfferImport(doc OfferRegistryDocument, req OfferPlanRequest) (*OfferImportPlan, error) {
-	if strings.TrimSpace(doc.SchemaVersion) != "0.1" {
-		return nil, fmt.Errorf("unsupported offers schema_version %q (expected \"0.1\")", doc.SchemaVersion)
+	if err := validateOffersDocumentVersion(doc.SchemaVersion); err != nil {
+		return nil, err
 	}
 
 	keys, err := g.Store.ListKeys()
@@ -466,8 +410,40 @@ func (g *Gateway) PlanOfferImport(doc OfferRegistryDocument, req OfferPlanReques
 	}, nil
 }
 
+func validateOffersDocumentVersion(version string) error {
+	version = strings.TrimSpace(version)
+	parts := strings.SplitN(version, ".", 2)
+	if len(parts) == 0 || parts[0] != "0" {
+		return fmt.Errorf("unsupported offers schema major version in %q (supported major version is 0)", version)
+	}
+	if version != contracts.SchemaVersion {
+		return fmt.Errorf("unsupported offers schema_version %q (expected %q)", version, contracts.SchemaVersion)
+	}
+	return nil
+}
+
+func parseOfferRegistryDocument(raw []byte, source string) (OfferRegistryDocument, error) {
+	var envelope struct {
+		SchemaVersion string `json:"schema_version"`
+	}
+	if err := json.Unmarshal(raw, &envelope); err != nil {
+		return OfferRegistryDocument{}, fmt.Errorf("parse %s offers json: %w", source, err)
+	}
+	if err := validateOffersDocumentVersion(envelope.SchemaVersion); err != nil {
+		return OfferRegistryDocument{}, err
+	}
+	var doc OfferRegistryDocument
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return OfferRegistryDocument{}, fmt.Errorf("parse %s offers json: %w", source, err)
+	}
+	return doc, nil
+}
+
 func (g *Gateway) loadOfferRegistryDoc(ctx context.Context, req OfferPlanRequest) (OfferRegistryDocument, error) {
 	if req.Document != nil {
+		if err := validateOffersDocumentVersion(req.Document.SchemaVersion); err != nil {
+			return OfferRegistryDocument{}, err
+		}
 		return *req.Document, nil
 	}
 	if p := strings.TrimSpace(req.SourcePath); p != "" {
@@ -478,11 +454,7 @@ func (g *Gateway) loadOfferRegistryDoc(ctx context.Context, req OfferPlanRequest
 		if int64(len(raw)) > offersPlanMaxBodyBytes {
 			return OfferRegistryDocument{}, &byteBudgetError{Resource: "offers_file", Limit: offersPlanMaxBodyBytes}
 		}
-		var doc OfferRegistryDocument
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return OfferRegistryDocument{}, fmt.Errorf("parse offers file: %w", err)
-		}
-		return doc, nil
+		return parseOfferRegistryDocument(raw, "offers file")
 	}
 
 	targetURL := strings.TrimSpace(req.SourceURL)
@@ -515,11 +487,25 @@ func (g *Gateway) loadOfferRegistryDoc(ctx context.Context, req OfferPlanRequest
 	if err != nil {
 		return OfferRegistryDocument{}, err
 	}
-	var doc OfferRegistryDocument
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return OfferRegistryDocument{}, fmt.Errorf("parse remote offers json: %w", err)
+	return parseOfferRegistryDocument(raw, "remote offers")
+}
+
+// FetchOffers loads and validates the configured Offer Registry feed through
+// the generated bridge contract boundary.
+func (g *Gateway) FetchOffers(ctx context.Context) (*contracts.OfferRegistryDocument, error) {
+	doc, err := g.loadOfferRegistryDoc(ctx, OfferPlanRequest{})
+	if err != nil {
+		return nil, err
 	}
-	return doc, nil
+	if err := validateOffersDocumentVersion(doc.SchemaVersion); err != nil {
+		return nil, err
+	}
+	return &doc, nil
+}
+
+// EmitLifecycle implements BridgePort with a background delivery context.
+func (g *Gateway) EmitLifecycle(ev contracts.LifecycleEvent) {
+	_, _ = g.EmitLifecycleEvent(context.Background(), ev)
 }
 
 // handleOffersPlan serves GET/POST /api/gateway/offers/plan as a strict dry-run
