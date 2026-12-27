@@ -14,6 +14,8 @@ github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec h1:W09IVJc94
 github.com/remyoudompheng/bigfft v0.0.0-20230129092748-24d4a6f8daec/go.mod h1:qqbHyh8v60DhA7CoWK5oRCqLrMHRGoxYCSS9EjAz6Eo=
 github.com/wxm0394/Multi-Armed-Bandit v0.2.1 h1:fQCrWcksp3zVe61SfasEEiwA8tG/E4Dz2di7tUWU+s4=
 github.com/wxm0394/Multi-Armed-Bandit v0.2.1/go.mod h1:ui3gJbXF4fpbQmwHFr6oW+ljpmXMws42Kt2J9OEAvsU=
+github.com/wxm0394/bridge-contracts v0.1.0 h1://zkzxgA29OzKRqNla6XTlfh3EnSde36ynJD5rzf9/I=
+github.com/wxm0394/bridge-contracts v0.1.0/go.mod h1:mhOYcZo2n1M1KKflSjpomqe07GpaEACQmybARAcy7CE=
 golang.org/x/mod v0.42.0 h1:ICeL3t2L30ljSPHHxDnR4fqVcBt/zR2zJAb9juavmQg=
 golang.org/x/mod v0.42.0/go.mod h1:u5fzIrRInkL8MaO1cbRkUHT64v303YIT5KEqpNr7jRs=
 golang.org/x/sync v0.24.0 h1:iqiDrGoDgyuvAKrhLQthUEzU/R378N78gXbBjxed7oA=
