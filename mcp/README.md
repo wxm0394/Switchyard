@@ -1,20 +1,20 @@
-# Switchyard MCP Server（把 Switchyard 免费算力池变成 Gemini Web / AI Studio 的外脑子 Agent）
+# Switchyard MCP Server (Turn Switchyard's Free Compute Pool into an External Sub-Agent for Gemini Web / AI Studio)
 
-`mcp/switchyard_mcp.py` 是一个**零第三方依赖**（纯 Python 3 标准库）的 `stdio` MCP Server。
-把它挂载到 **GemBridge** 或 **MCP-SuperAssistant-G** 后，你在 `gemini.google.com/app` 或 `aistudio.google.com` 对话时，Gemini Web 只需担任「总架构师」，把大量消耗 Token 的读码、总结、翻译、多模型交叉评审自动卸载到你本地或 RackNerd 上的 **Switchyard MAB 免费模型池**。
+`mcp/switchyard_mcp.py` is a **zero-third-party-dependency** (pure Python 3 standard library) `stdio` MCP Server.
+Once attached to **GemBridge** or **MCP-SuperAssistant-G**, Gemini Web can act as the "Chief Architect" while offloading token-heavy code reading, summarization, translation, and multi-model cross-review tasks to your local or RackNerd **Switchyard MAB free model pool**.
 
-## 暴露的 4 个 MCP 工具
+## 4 Exposed MCP Tools
 
-| 工具名 | 作用 |
+| Tool Name | Purpose |
 | :--- | :--- |
-| `switchyard_list_models` | 查询 Switchyard 当前在线的模型与轮转别名（`/v1/models`） |
-| `switchyard_ask` | 把子任务委派给 Switchyard 免费/廉价模型，自动剥离 `<think>` 节省网页上下文 |
-| `switchyard_scan_files` | 在 `SWITCHYARD_WORKSPACE_ROOT` 沙箱内读取最多 20 个本地文件，用 Switchyard 消耗 Token 完成分析，仅把精炼结论传回 Gemini Web |
-| `switchyard_cross_check` | 把 Gemini Web 写好的代码/方案送给 Switchyard 里的另一个模型做独立 Peer Review |
+| `switchyard_list_models` | Query models and rotation aliases currently online in Switchyard (`/v1/models`) |
+| `switchyard_ask` | Delegate subtasks to free/low-cost Switchyard models, automatically stripping `<think>` blocks to save web context |
+| `switchyard_scan_files` | Read up to 20 local files inside the `SWITCHYARD_WORKSPACE_ROOT` sandbox, analyze them using Switchyard tokens, and return only concise findings to Gemini Web |
+| `switchyard_cross_check` | Send code/designs written by Gemini Web to another model in Switchyard for independent peer review |
 
-## 接入方式 1：挂载到 GemBridge / MCP-SuperAssistant-G（标准 `mcpServers` JSON）
+## Integration Option 1: Attach to GemBridge / MCP-SuperAssistant-G (Standard `mcpServers` JSON)
 
-将以下配置添加到 **GemBridge** 的 MCP Hub 配置或 **MCP-SuperAssistant-G** 的本地 MCP 代理配置文件中：
+Add the following configuration to **GemBridge**'s MCP Hub config or **MCP-SuperAssistant-G**'s local MCP proxy configuration file:
 
 ```json
 {
@@ -24,7 +24,7 @@
       "args": ["/path/to/Switchyard/mcp/switchyard_mcp.py"],
       "env": {
         "SWITCHYARD_BASE_URL": "http://127.0.0.1:3000/v1",
-        "SWITCHYARD_API_KEY": "你的-switchyard-key-如有",
+        "SWITCHYARD_API_KEY": "your-switchyard-key-if-any",
         "SWITCHYARD_DEFAULT_MODEL": "auto",
         "SWITCHYARD_WORKSPACE_ROOT": "/path/to/your/workspace"
       }
@@ -33,16 +33,16 @@
 }
 ```
 
-> 如果你的 Switchyard 部署在 RackNerd VPS 上，把 `SWITCHYARD_BASE_URL` 改成你的网关地址（例如 `https://railways.astana.qzz.io/v1` 或 Tailscale 地址 `http://100.107.4.47:3000/v1`）即可。
+> If your Switchyard instance is deployed on a RackNerd VPS, point `SWITCHYARD_BASE_URL` to your gateway endpoint (e.g., `https://railways.astana.qzz.io/v1` or a Tailscale address like `http://100.107.4.47:3000/v1`).
 
-## 在 `gemini.google.com/app` 中的用法示例
+## Usage Examples in `gemini.google.com/app`
 
-- **卸载大仓库读码**：
-  > 「调用 `switchyard_scan_files` 读取 `go/internal/gateway/gateway.go` 和 `go/internal/gateway/admin.go`，帮我总结 MAB 路由权重是怎么持久化的，只给我核心结论。」
-- **多模型交叉复核**：
-  > 「把你刚才写的这段 Go 代码发给 `switchyard_cross_check`（指定模型 `deepseek-v3` 或 `auto`），检查有没有并发竞态或安全隐患。」
+- **Offload large-repo code reading**:
+  > "Call `switchyard_scan_files` to read `go/internal/gateway/gateway.go` and `go/internal/gateway/admin.go`, summarize how MAB routing weights are persisted, and return only the key conclusions."
+- **Multi-model cross-review**:
+  > "Send the Go code you just wrote to `switchyard_cross_check` (using model `deepseek-v3` or `auto`) to check for concurrency races or security issues."
 
-## 本地自测
+## Local Self-Test
 
 ```bash
 python3 -m unittest discover -s mcp -v
